@@ -1,5 +1,6 @@
 mod protocol;
 mod tunnel;
+mod websocket;
 
 use web_sys::BinaryType;
 use worker::{event, Context, Env, Request, Response, Result, WebSocketPair};
@@ -24,7 +25,15 @@ async fn fetch(req: Request, _env: Env, ctx: Context) -> Result<Response> {
     let WebSocketPair { client, server } = WebSocketPair::new()?;
     server.as_ref().set_binary_type(BinaryType::Arraybuffer);
     server.accept()?;
-    let response = Response::from_websocket(client)?;
+    let mut response = Response::from_websocket(client)?;
+    if let Some(protocol) = early_data
+        .as_deref()
+        .and_then(protocol::early_data_subprotocol)
+    {
+        response
+            .headers_mut()
+            .set("Sec-WebSocket-Protocol", protocol)?;
+    }
 
     ctx.wait_until(async move {
         let close_code = match tunnel::run(&server, early_data, fallback_host.as_deref()).await {

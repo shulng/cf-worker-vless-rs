@@ -78,6 +78,17 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, &'static 
     }))
 }
 
+pub(crate) fn early_data_subprotocol(value: &str) -> Option<&str> {
+    let token = value.trim_matches([' ', '\t']);
+    // A subprotocol must be a single HTTP token. Padding and '/' are only valid as raw early data.
+    (!token.is_empty()
+        && token.len() % 4 != 1
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'_')))
+    .then_some(token)
+}
+
 pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, DecodeError> {
     const EARLY_DATA: GeneralPurpose = GeneralPurpose::new(
         &alphabet::STANDARD,
@@ -94,6 +105,9 @@ pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, DecodeError> {
             _ => Some(ch),
         })
         .collect();
+    if normalized.contains('=') && !normalized.len().is_multiple_of(4) {
+        return Err(DecodeError::InvalidPadding);
+    }
     EARLY_DATA.decode(normalized)
 }
 
@@ -144,6 +158,15 @@ mod tests {
             assert_eq!(decode_early_data(value).unwrap(), [0xfb, 0xff]);
         }
         assert!(decode_early_data("hello, world").is_err());
+        assert_eq!(decode_early_data("YQ="), Err(DecodeError::InvalidPadding));
+    }
+
+    #[test]
+    fn selects_only_a_single_valid_early_data_subprotocol() {
+        assert_eq!(early_data_subprotocol(" -_8	"), Some("-_8"));
+        for value in ["", "-", "-_8=", "+/8", "a b", "YWJj, ZGVm"] {
+            assert_eq!(early_data_subprotocol(value), None);
+        }
     }
 
     #[test]

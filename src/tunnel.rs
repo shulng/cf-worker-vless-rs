@@ -1,32 +1,31 @@
-use std::{net::Ipv6Addr, pin::pin};
+use std::{cell::RefCell, net::Ipv6Addr, pin::pin};
 
-use futures_util::{
-    future::{select, Either},
-    StreamExt,
-};
+use futures_util::future::{select, Either};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use worker::{
-    js_sys::Uint8Array, Error, EventStream, Fetch, Headers, Method, Request, RequestInit, Result,
-    Socket, WebSocket, WebsocketEvent,
+    js_sys::Uint8Array, Error, Fetch, Headers, Method, Request, RequestInit, Result, Socket,
+    WebSocket,
 };
 
 use crate::protocol::{decode_early_data, dns_datagram, parse_header, Destination};
+use crate::websocket::Input;
 
 const DOH_URL: &str = "https://1.1.1.1/dns-query";
+const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
 
 pub(crate) async fn run(
     ws: &WebSocket,
     early_data: Option<String>,
     fallback_host: Option<&str>,
 ) -> Result<()> {
-    let mut events = ws.events()?;
+    let input = Input::listen(ws)?;
     let mut initial = decode_early_data(early_data.as_deref().unwrap_or_default())
         .map_err(|error| Error::from(format!("invalid VLESS early data: {error}")))?;
     let header = loop {
         if let Some(header) = parse_header(&initial)? {
             break header;
         }
-        let Some(bytes) = next_binary(&mut events).await? else {
+        let Some(bytes) = input.next().await? else {
             return Ok(());
         };
         initial.extend_from_slice(&bytes);
@@ -36,26 +35,43 @@ pub(crate) async fn run(
         ws,
         header: Some([header.version, 0]),
     };
-    match header.destination {
+    let payload_start = initial.len() - header.payload.len();
+    let destination = header.destination;
+    initial.drain(..payload_start);
+    match destination {
         Destination::Tcp { host, port } => {
-            let end = relay_tcp(&mut replies, &mut events, &host, port, header.payload).await?;
-            if end == TcpEnd::NoReply {
-                let host = fallback_host.unwrap_or(&host);
-                relay_tcp(&mut replies, &mut events, host, port, header.payload).await?;
+            let replay = RefCell::new(Replay::Buffered(Vec::new()));
+            match relay_tcp(&mut replies, &input, &host, port, initial, Some(&replay)).await {
+                TcpEnd::Client(result) => result,
+                TcpEnd::Upstream(result) => {
+                    if let Some(client) = input.end() {
+                        return client;
+                    }
+                    let bytes = match replay.into_inner() {
+                        Replay::Buffered(bytes) => bytes,
+                        Replay::Replied => return result,
+                        Replay::LimitExceeded => {
+                            result?;
+                            return Err(Error::from("TCP replay buffer limit exceeded"));
+                        }
+                    };
+                    let host = fallback_host.unwrap_or(&host);
+                    relay_tcp(&mut replies, &input, host, port, bytes, None)
+                        .await
+                        .result()
+                }
             }
-            Ok(())
         }
-        Destination::Dns => relay_dns(&mut replies, &mut events, header.payload).await,
-    }
-}
-
-async fn next_binary(events: &mut EventStream<'_>) -> Result<Option<Vec<u8>>> {
-    match events.next().await.transpose()? {
-        Some(WebsocketEvent::Message(message)) => message
-            .bytes()
-            .map(Some)
-            .ok_or_else(|| Error::from("expected a binary WebSocket frame")),
-        Some(WebsocketEvent::Close(_)) | None => Ok(None),
+        Destination::Dns => {
+            match select(
+                pin!(input.wait_for_end(true)),
+                pin!(relay_dns(&mut replies, &input, initial)),
+            )
+            .await
+            {
+                Either::Left((result, _)) | Either::Right((result, _)) => result,
+            }
+        }
     }
 }
 
@@ -77,62 +93,147 @@ impl Replies<'_> {
     }
 }
 
-#[derive(PartialEq, Eq)]
 enum TcpEnd {
-    Finished,
-    NoReply,
+    Client(Result<()>),
+    Upstream(Result<()>),
 }
 
-async fn relay_tcp(
-    replies: &mut Replies<'_>,
-    events: &mut EventStream<'_>,
+impl TcpEnd {
+    fn result(self) -> Result<()> {
+        match self {
+            Self::Client(result) | Self::Upstream(result) => result,
+        }
+    }
+}
+
+enum Replay {
+    Buffered(Vec<u8>),
+    LimitExceeded,
+    Replied,
+}
+
+impl Replay {
+    fn remember(&mut self, bytes: &[u8]) {
+        if let Self::Buffered(saved) = self {
+            if saved.len() + bytes.len() <= MAX_REPLAY_BYTES {
+                saved.extend_from_slice(bytes);
+            } else {
+                // Replaying a prefix of the stream would lose data.
+                *self = Self::LimitExceeded;
+            }
+        }
+    }
+}
+
+async fn connect_tcp(
+    input: &Input<'_>,
     host: &str,
     port: u16,
-    initial: &[u8],
-) -> Result<TcpEnd> {
+) -> std::result::Result<Socket, TcpEnd> {
     // Workers requires brackets around IPv6 literals in socket addresses.
     let hostname = match host.parse::<Ipv6Addr>() {
         Ok(address) => format!("[{address}]"),
         Err(_) => host.to_owned(),
     };
-    let socket = Socket::builder().connect(hostname, port)?;
+    let mut socket = Socket::builder()
+        .connect(hostname, port)
+        .map_err(|error| TcpEnd::Upstream(Err(error)))?;
+    let end = match select(pin!(input.wait_for_end(true)), pin!(socket.opened())).await {
+        Either::Left((result, _)) => Some(TcpEnd::Client(result)),
+        Either::Right((Err(error), _)) => Some(TcpEnd::Upstream(Err(error))),
+        Either::Right((Ok(_), _)) => None,
+    };
+    if let Some(end) = end {
+        let _ = socket.close().await;
+        return Err(end);
+    }
+    Ok(socket)
+}
+
+async fn relay_tcp(
+    replies: &mut Replies<'_>,
+    input: &Input<'_>,
+    host: &str,
+    port: u16,
+    initial: Vec<u8>,
+    replay: Option<&RefCell<Replay>>,
+) -> TcpEnd {
+    let socket = match connect_tcp(input, host, port).await {
+        Ok(socket) => socket,
+        Err(end) => {
+            if let (TcpEnd::Upstream(_), Some(replay)) = (&end, replay) {
+                replay.replace(Replay::Buffered(initial));
+            }
+            return end;
+        }
+    };
+    if let Some(replay) = replay {
+        replay.borrow_mut().remember(&initial);
+    }
     let (mut reader, mut writer) = io::split(socket);
     let result = {
-        let upload = async {
-            writer.write_all(initial).await?;
-            while let Some(bytes) = next_binary(events).await? {
-                writer.write_all(&bytes).await?;
-            }
-            Ok(TcpEnd::Finished)
-        };
+        let upload = upload_tcp(&mut writer, input, initial, replay);
         let download = async {
+            let mut replay = replay;
             let mut chunk = vec![0; 16 * 1024];
             loop {
-                let count = reader.read(&mut chunk).await?;
-                if count == 0 {
-                    return Ok(if replies.header.is_some() {
-                        TcpEnd::NoReply
-                    } else {
-                        TcpEnd::Finished
-                    });
+                let count = match reader.read(&mut chunk).await {
+                    Ok(0) => return TcpEnd::Upstream(Ok(())),
+                    Ok(count) => count,
+                    Err(error) => return TcpEnd::Upstream(Err(error.into())),
+                };
+                if let Some(replay) = replay.take() {
+                    replay.replace(Replay::Replied);
                 }
-                replies.send(&chunk[..count])?;
+                if let Err(error) = replies.send(&chunk[..count]) {
+                    return TcpEnd::Client(Err(error));
+                }
             }
         };
-        match select(pin!(upload), pin!(download)).await {
-            Either::Left((result, _)) | Either::Right((result, _)) => result,
+        let transfer = async {
+            match select(pin!(download), pin!(upload)).await {
+                Either::Left((result, _)) | Either::Right((result, _)) => result,
+            }
+        };
+        match select(pin!(input.wait_for_end(false)), pin!(transfer)).await {
+            Either::Left((result, _)) => TcpEnd::Client(result),
+            Either::Right((result, _)) => result,
         }
     };
     let _ = reader.unsplit(writer).close().await;
     result
 }
 
+async fn upload_tcp(
+    writer: &mut io::WriteHalf<Socket>,
+    input: &Input<'_>,
+    initial: Vec<u8>,
+    replay: Option<&RefCell<Replay>>,
+) -> TcpEnd {
+    if let Err(error) = writer.write_all(&initial).await {
+        return TcpEnd::Upstream(Err(error.into()));
+    }
+    drop(initial);
+    loop {
+        let bytes = match input.next().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return TcpEnd::Client(Ok(())),
+            Err(error) => return TcpEnd::Client(Err(error)),
+        };
+        if let Some(replay) = replay {
+            replay.borrow_mut().remember(&bytes);
+        }
+        if let Err(error) = writer.write_all(&bytes).await {
+            return TcpEnd::Upstream(Err(error.into()));
+        }
+    }
+}
+
 async fn relay_dns(
     replies: &mut Replies<'_>,
-    events: &mut EventStream<'_>,
-    initial: &[u8],
+    input: &Input<'_>,
+    mut buffer: Vec<u8>,
 ) -> Result<()> {
-    let mut buffer = initial.to_vec();
     loop {
         let mut remaining = buffer.as_slice();
         while let Some((query, rest)) = dns_datagram(remaining) {
@@ -147,7 +248,7 @@ async fn relay_dns(
         }
         let consumed = buffer.len() - remaining.len();
         buffer.drain(..consumed);
-        let Some(bytes) = next_binary(events).await? else {
+        let Some(bytes) = input.next().await? else {
             return Ok(());
         };
         buffer.extend_from_slice(&bytes);
@@ -168,4 +269,19 @@ async fn resolve_dns(query: &[u8]) -> Result<Vec<u8>> {
         return Err(Error::from(format!("DoH HTTP {}", response.status_code())));
     }
     response.bytes().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_limit_discards_the_entire_prefix() {
+        let mut replay = Replay::Buffered(Vec::new());
+        replay.remember(&vec![0; MAX_REPLAY_BYTES - 1]);
+        replay.remember(&[1]);
+        assert!(matches!(&replay, Replay::Buffered(bytes) if bytes.len() == MAX_REPLAY_BYTES));
+        replay.remember(&[2]);
+        assert!(matches!(replay, Replay::LimitExceeded));
+    }
 }
