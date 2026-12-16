@@ -12,6 +12,7 @@ use crate::websocket::Input;
 
 const DOH_URL: &str = "https://1.1.1.1/dns-query";
 const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
 
 pub(crate) async fn run(
     ws: &WebSocket,
@@ -81,15 +82,20 @@ struct Replies<'a> {
 }
 
 impl Replies<'_> {
-    fn send(&mut self, payload: &[u8]) -> Result<()> {
+    fn send(&mut self, mut payload: &[u8]) -> Result<()> {
         if let Some(header) = self.header.take() {
-            let mut frame = Vec::with_capacity(header.len() + payload.len());
+            let first_len = payload.len().min(MAX_RESPONSE_MESSAGE_BYTES - header.len());
+            let (first, remaining) = payload.split_at(first_len);
+            let mut frame = Vec::with_capacity(header.len() + first.len());
             frame.extend_from_slice(&header);
-            frame.extend_from_slice(payload);
-            self.ws.send_with_bytes(frame)
-        } else {
-            self.ws.send_with_bytes(payload)
+            frame.extend_from_slice(first);
+            self.ws.send_with_bytes(frame)?;
+            payload = remaining;
         }
+        for chunk in payload.chunks(MAX_RESPONSE_MESSAGE_BYTES) {
+            self.ws.send_with_bytes(chunk)?;
+        }
+        Ok(())
     }
 }
 
