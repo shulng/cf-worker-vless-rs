@@ -11,7 +11,6 @@ use crate::protocol::{decode_early_data, dns_datagram, parse_header, Destination
 use crate::websocket::Input;
 
 const DOH_URL: &str = "https://1.1.1.1/dns-query";
-const MAX_REPLAY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
 
 pub(crate) async fn run(
@@ -51,10 +50,6 @@ pub(crate) async fn run(
                     let bytes = match replay.into_inner() {
                         Replay::Buffered(bytes) => bytes,
                         Replay::Replied => return result,
-                        Replay::LimitExceeded => {
-                            result?;
-                            return Err(Error::from("TCP replay buffer limit exceeded"));
-                        }
                     };
                     let host = fallback_host.unwrap_or(&host);
                     relay_tcp(&mut replies, &input, host, port, bytes, None)
@@ -114,19 +109,13 @@ impl TcpEnd {
 
 enum Replay {
     Buffered(Vec<u8>),
-    LimitExceeded,
     Replied,
 }
 
 impl Replay {
     fn remember(&mut self, bytes: &[u8]) {
         if let Self::Buffered(saved) = self {
-            if saved.len() + bytes.len() <= MAX_REPLAY_BYTES {
-                saved.extend_from_slice(bytes);
-            } else {
-                // Replaying a prefix of the stream would lose data.
-                *self = Self::LimitExceeded;
-            }
+            saved.extend_from_slice(bytes);
         }
     }
 }
@@ -280,12 +269,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replay_limit_discards_the_entire_prefix() {
+    fn replay_buffers_large_payloads_without_limit() {
         let mut replay = Replay::Buffered(Vec::new());
-        replay.remember(&vec![0; MAX_REPLAY_BYTES - 1]);
-        replay.remember(&[1]);
-        assert!(matches!(&replay, Replay::Buffered(bytes) if bytes.len() == MAX_REPLAY_BYTES));
-        replay.remember(&[2]);
-        assert!(matches!(replay, Replay::LimitExceeded));
+        let payload = vec![7; 5 * 1024 * 1024];
+        replay.remember(&payload);
+        assert!(matches!(replay, Replay::Buffered(bytes) if bytes == payload));
     }
 }

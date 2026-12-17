@@ -8,9 +8,6 @@ use worker::{
     Error, Result, WebSocket,
 };
 
-const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
-const MAX_PENDING_MESSAGES: usize = 256;
-
 #[derive(Clone, Copy)]
 enum InputEnd {
     Closed,
@@ -27,36 +24,24 @@ impl InputEnd {
 }
 
 struct Queue<T> {
-    frames: VecDeque<(T, usize)>,
-    bytes: usize,
+    frames: VecDeque<T>,
 }
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
         Self {
             frames: VecDeque::new(),
-            bytes: 0,
         }
     }
 }
 
 impl<T> Queue<T> {
-    fn push(&mut self, frame: T, size: usize) -> bool {
-        // Preserve the runtime's allowance for one large WebSocket message.
-        if self.frames.len() >= MAX_PENDING_MESSAGES
-            || (!self.frames.is_empty() && self.bytes + size > MAX_PENDING_BYTES)
-        {
-            return false;
-        }
-        self.frames.push_back((frame, size));
-        self.bytes += size;
-        true
+    fn push(&mut self, frame: T) {
+        self.frames.push_back(frame);
     }
 
     fn pop(&mut self) -> Option<T> {
-        let (frame, size) = self.frames.pop_front()?;
-        self.bytes -= size;
-        Some(frame)
+        self.frames.pop_front()
     }
 }
 
@@ -91,12 +76,7 @@ impl Shared {
         }
         let data = event.unchecked_into::<MessageEvent>().data();
         match data.dyn_into::<ArrayBuffer>() {
-            Ok(bytes) => {
-                let size = bytes.byte_length() as usize;
-                if !state.queue.push(Uint8Array::new(&bytes), size) {
-                    state.finish(InputEnd::Failed("WebSocket receive queue limit exceeded"));
-                }
-            }
+            Ok(bytes) => state.queue.push(Uint8Array::new(&bytes)),
             Err(_) => state.finish(InputEnd::Failed("expected a binary WebSocket frame")),
         }
         drop(state);
@@ -196,26 +176,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn limits_pending_bytes_but_preserves_one_large_message() {
+    fn preserves_order_for_many_pending_frames() {
         let mut queue = Queue::default();
-        assert!(queue.push(1, MAX_PENDING_BYTES));
-        assert!(!queue.push(2, 1));
-        assert_eq!(queue.pop(), Some(1));
-        assert!(queue.push(3, MAX_PENDING_BYTES + 1));
-        assert!(!queue.push(4, 0));
-        assert_eq!(queue.pop(), Some(3));
-        assert!(queue.push(5, 1));
-        assert_eq!(queue.pop(), Some(5));
-    }
-
-    #[test]
-    fn limits_even_empty_messages_and_preserves_order() {
-        let mut queue = Queue::default();
-        for frame in 0..MAX_PENDING_MESSAGES {
-            assert!(queue.push(frame, 0));
+        for frame in 0..1024 {
+            queue.push(frame);
         }
-        assert!(!queue.push(MAX_PENDING_MESSAGES, 0));
-        for frame in 0..MAX_PENDING_MESSAGES {
+        for frame in 0..1024 {
             assert_eq!(queue.pop(), Some(frame));
         }
         assert_eq!(queue.pop(), None);
