@@ -162,6 +162,25 @@ mod tests {
     }
 
     #[test]
+    fn matches_atob_padding_and_whitespace_rules() {
+        for value in [
+            "YQ", "YQ==", "YR", "YWI=", "YWI", "YWJj", "-_8", "+/8=", "iYU", "iYU=", "YQ==\n",
+            "Y Q ==",
+        ] {
+            assert!(
+                decode_early_data(value).is_ok(),
+                "expected valid: {value:?}"
+            );
+        }
+        for value in ["YQ=", "YWJj=", "YQ==AAAA", "/w=", "a", "="] {
+            assert!(
+                decode_early_data(value).is_err(),
+                "expected invalid: {value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn selects_only_a_single_valid_early_data_subprotocol() {
         assert_eq!(early_data_subprotocol(" -_8	"), Some("-_8"));
         for value in ["", "-", "-_8=", "+/8", "a b", "YWJj, ZGVm"] {

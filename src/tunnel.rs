@@ -271,9 +271,7 @@ async fn resolve_dns(query: &[u8]) -> Result<Vec<u8>> {
     let mut response = Fetch::Request(Request::new_with_init(DOH_URL, &init)?)
         .send()
         .await?;
-    if !(200..300).contains(&response.status_code()) {
-        return Err(Error::from(format!("DoH HTTP {}", response.status_code())));
-    }
+    // 与原版一致：不检查 HTTP 状态码，直接读取并转发响应正文。
     response.bytes().await
 }
 
