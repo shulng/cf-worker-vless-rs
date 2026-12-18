@@ -1,6 +1,9 @@
-use std::{cell::RefCell, net::Ipv6Addr, pin::pin};
+use std::{cell::Cell, net::Ipv6Addr, pin::pin, rc::Rc, task::Poll};
 
-use futures_util::future::{pending, select, Either};
+use futures_util::{
+    future::{pending, poll_fn, select, Either},
+    task::AtomicWaker,
+};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use worker::{
     js_sys::Uint8Array, Error, Fetch, Headers, Method, Request, RequestInit, Result, Socket,
@@ -38,23 +41,24 @@ pub(crate) async fn run(
     };
     let payload_start = initial.len() - header.payload.len();
     let destination = header.destination;
-    initial.drain(..payload_start);
+    if payload_start > 0 {
+        initial.drain(..payload_start);
+    }
     match destination {
         Destination::Tcp { host, port } => {
-            let replay = RefCell::new(Replay::Buffered(Vec::new()));
-            match relay_tcp(&mut replies, &input, &host, port, initial, Some(&replay)).await {
-                TcpEnd::Client(result) => result,
-                TcpEnd::Upstream(result) => {
+            match relay_tcp(&mut replies, &input, &host, port, vec![initial], true).await {
+                (TcpEnd::Client(result), _) => result,
+                (TcpEnd::Upstream(result), frames) => {
                     if let Some(error) = input.failure() {
                         return Err(error);
                     }
-                    let bytes = match replay.into_inner() {
-                        Replay::Buffered(bytes) => bytes,
-                        Replay::Replied => return result,
+                    let Some(frames) = frames else {
+                        return result;
                     };
                     let host = fallback_host.unwrap_or(&host);
-                    relay_tcp(&mut replies, &input, host, port, bytes, None)
+                    relay_tcp(&mut replies, &input, host, port, frames, false)
                         .await
+                        .0
                         .result()
                 }
             }
@@ -88,17 +92,31 @@ impl Replies<'_> {
         Ok(())
     }
 
-    fn send(&mut self, mut payload: &[u8]) -> Result<()> {
+    /// Send one VLESS payload. `prefix` belongs to this payload (for example
+    /// a DNS length), whereas the VLESS response header is sent only once.
+    /// Combining the prefix and payload in a reused stack buffer avoids an
+    /// allocation for every upstream read.
+    fn send(&mut self, prefix: &[u8], payload: &[u8]) -> Result<()> {
+        let mut leading = [0u8; 4];
+        let mut prefix_len = 0;
         if let Some(header) = self.header.take() {
-            let first_len = payload.len().min(MAX_RESPONSE_MESSAGE_BYTES - header.len());
-            let (first, remaining) = payload.split_at(first_len);
-            let mut frame = Vec::with_capacity(header.len() + first.len());
-            frame.extend_from_slice(&header);
-            frame.extend_from_slice(first);
-            self.send_frame(&frame)?;
-            payload = remaining;
+            leading[..header.len()].copy_from_slice(&header);
+            prefix_len = header.len();
         }
-        for chunk in payload.chunks(MAX_RESPONSE_MESSAGE_BYTES) {
+        leading[prefix_len..prefix_len + prefix.len()].copy_from_slice(prefix);
+        prefix_len += prefix.len();
+        if prefix_len == 0 {
+            for chunk in payload.chunks(MAX_RESPONSE_MESSAGE_BYTES) {
+                self.send_frame(chunk)?;
+            }
+            return Ok(());
+        }
+        let first_len = payload.len().min(MAX_RESPONSE_MESSAGE_BYTES - prefix_len);
+        let mut first = [0u8; MAX_RESPONSE_MESSAGE_BYTES];
+        first[..prefix_len].copy_from_slice(&leading[..prefix_len]);
+        first[prefix_len..prefix_len + first_len].copy_from_slice(&payload[..first_len]);
+        self.send_frame(&first[..prefix_len + first_len])?;
+        for chunk in payload[first_len..].chunks(MAX_RESPONSE_MESSAGE_BYTES) {
             self.send_frame(chunk)?;
         }
         Ok(())
@@ -118,15 +136,77 @@ impl TcpEnd {
     }
 }
 
-enum Replay {
-    Buffered(Vec<u8>),
-    Replied,
+/// Lets the download half notify an idle upload that it can release replay.
+struct ReplySignal {
+    set: Cell<bool>,
+    waker: AtomicWaker,
+}
+
+impl ReplySignal {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            set: Cell::new(false),
+            waker: AtomicWaker::new(),
+        })
+    }
+
+    fn set(&self) {
+        self.set.set(true);
+        self.waker.wake();
+    }
+
+    fn is_set(&self) -> bool {
+        self.set.get()
+    }
+
+    async fn wait(self: Rc<Self>) {
+        poll_fn(|cx| {
+            if self.is_set() {
+                return Poll::Ready(());
+            }
+            self.waker.register(cx.waker());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Uplink frames retained for the one permitted fallback. Each frame keeps
+/// its own allocation, so retaining it does not copy the payload. The shared
+/// signal lets the download half release the list when a reply arrives.
+struct Replay {
+    saved: Vec<Vec<u8>>,
+    next: usize,
+    replied: Rc<ReplySignal>,
 }
 
 impl Replay {
-    fn remember(&mut self, bytes: &[u8]) {
-        if let Self::Buffered(saved) = self {
-            saved.extend_from_slice(bytes);
+    fn new(saved: Vec<Vec<u8>>) -> Self {
+        Self {
+            saved,
+            next: 0,
+            replied: ReplySignal::new(),
+        }
+    }
+
+    /// Returns true if a reply released the frames on this poll.
+    fn discard_after_reply(&mut self) -> bool {
+        if self.replied.is_set() {
+            if self.saved.is_empty() {
+                return false;
+            }
+            self.saved.clear();
+            self.next = 0;
+            return true;
+        }
+        false
+    }
+
+    fn into_frames(self) -> Option<Vec<Vec<u8>>> {
+        if self.replied.is_set() {
+            None
+        } else {
+            Some(self.saved)
         }
     }
 }
@@ -161,26 +241,30 @@ async fn relay_tcp(
     input: &Input<'_>,
     host: &str,
     port: u16,
-    initial: Vec<u8>,
-    replay: Option<&RefCell<Replay>>,
-) -> TcpEnd {
+    initial: Vec<Vec<u8>>,
+    allow_fallback: bool,
+) -> (TcpEnd, Option<Vec<Vec<u8>>>) {
     let socket = match connect_tcp(input, host, port).await {
         Ok(socket) => socket,
         Err(end) => {
-            if let (TcpEnd::Upstream(_), Some(replay)) = (&end, replay) {
-                replay.replace(Replay::Buffered(initial));
-            }
-            return end;
+            let frames = if allow_fallback && matches!(end, TcpEnd::Upstream(_)) {
+                Some(initial)
+            } else {
+                None
+            };
+            return (end, frames);
         }
     };
-    if let Some(replay) = replay {
-        replay.borrow_mut().remember(&initial);
-    }
+    let (initial, mut replay) = if allow_fallback {
+        (Vec::new(), Some(Replay::new(initial)))
+    } else {
+        (initial, None)
+    };
     let (mut reader, mut writer) = io::split(socket);
+    let signal = replay.as_ref().map(|replay| Rc::clone(&replay.replied));
     let result = {
-        let upload = upload_tcp(&mut writer, input, initial, replay);
+        let upload = upload_tcp(&mut writer, input, initial, replay.as_mut());
         let download = async {
-            let mut replay = replay;
             let mut chunk = vec![0; 16 * 1024];
             loop {
                 let count = match reader.read(&mut chunk).await {
@@ -188,10 +272,10 @@ async fn relay_tcp(
                     Ok(count) => count,
                     Err(error) => return TcpEnd::Upstream(Err(error.into())),
                 };
-                if let Some(replay) = replay.take() {
-                    replay.replace(Replay::Replied);
+                if let Some(signal) = &signal {
+                    signal.set();
                 }
-                if let Err(error) = replies.send(&chunk[..count]) {
+                if let Err(error) = replies.send(&[], &chunk[..count]) {
                     return TcpEnd::Client(Err(error));
                 }
             }
@@ -206,39 +290,66 @@ async fn relay_tcp(
             Either::Right((result, _)) => result,
         }
     };
+    // Both relay futures are gone, so a reply can release every retained
+    // frame before waiting for the socket to close.
+    let frames = replay.and_then(Replay::into_frames);
     let _ = reader.unsplit(writer).close().await;
-    result
+    (result, frames)
 }
 
 async fn upload_tcp(
     writer: &mut io::WriteHalf<Socket>,
     input: &Input<'_>,
-    initial: Vec<u8>,
-    replay: Option<&RefCell<Replay>>,
+    initial: Vec<Vec<u8>>,
+    mut replay: Option<&mut Replay>,
 ) -> TcpEnd {
-    if let Err(error) = writer.write_all(&initial).await {
-        return TcpEnd::Upstream(Err(error.into()));
-    }
-    drop(initial);
+    let mut queued = initial.into_iter();
     loop {
-        let bytes = match input.next().await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                // A clean close ends only the uplink. Forward FIN so a response
-                // after request EOF can arrive, then keep reading until upstream ends.
-                if let Err(error) = writer.shutdown().await {
+        if let Some(replay) = replay.as_deref_mut() {
+            replay.discard_after_reply();
+            if let Some(frame) = replay.saved.get(replay.next) {
+                if let Err(error) = writer.write_all(frame).await {
                     return TcpEnd::Upstream(Err(error.into()));
                 }
-                return pending::<TcpEnd>().await;
+                replay.next += 1;
+                continue;
             }
-            Err(error) => return TcpEnd::Client(Err(error)),
-        };
-        // Record the whole frame before writing: a partial write may still
-        // reach the first upstream, but the fallback needs the complete frame.
-        if let Some(replay) = replay {
-            replay.borrow_mut().remember(&bytes);
         }
-        if let Err(error) = writer.write_all(&bytes).await {
+        let frame = if let Some(frame) = queued.next() {
+            frame
+        } else {
+            let next = match replay.as_deref() {
+                Some(replay) if !replay.replied.is_set() => {
+                    let reply = pin!(replay.replied.clone().wait());
+                    match select(pin!(input.next()), reply).await {
+                        Either::Left((result, _)) => result,
+                        Either::Right(((), _)) => continue,
+                    }
+                }
+                _ => input.next().await,
+            };
+            match next {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    // A clean close ends only the uplink. Forward FIN so a response
+                    // after request EOF can arrive, then keep reading until upstream ends.
+                    if let Err(error) = writer.shutdown().await {
+                        return TcpEnd::Upstream(Err(error.into()));
+                    }
+                    return pending::<TcpEnd>().await;
+                }
+                Err(error) => return TcpEnd::Client(Err(error)),
+            }
+        };
+        // Retain the allocation before the first poll: a partial write, or a
+        // pending write cancelled by upstream EOF, must replay the whole frame.
+        if let Some(replay) = replay.as_deref_mut() {
+            if !replay.replied.is_set() && !frame.is_empty() {
+                replay.saved.push(frame);
+                continue;
+            }
+        }
+        if let Err(error) = writer.write_all(&frame).await {
             return TcpEnd::Upstream(Err(error.into()));
         }
     }
@@ -255,10 +366,7 @@ async fn relay_dns(
             let answer = resolve_dns(query).await?;
             let length = u16::try_from(answer.len())
                 .map_err(|_| Error::from("DoH response exceeds the VLESS datagram size"))?;
-            let mut frame = Vec::with_capacity(2 + answer.len());
-            frame.extend_from_slice(&length.to_be_bytes());
-            frame.extend_from_slice(&answer);
-            replies.send(&frame)?;
+            replies.send(&length.to_be_bytes(), &answer)?;
             remaining = rest;
         }
         let consumed = buffer.len() - remaining.len();
@@ -290,9 +398,31 @@ mod tests {
 
     #[test]
     fn replay_buffers_large_payloads_without_limit() {
-        let mut replay = Replay::Buffered(Vec::new());
         let payload = vec![7; 5 * 1024 * 1024];
-        replay.remember(&payload);
-        assert!(matches!(replay, Replay::Buffered(bytes) if bytes == payload));
+        let address = payload.as_ptr();
+        let frames = Replay::new(vec![payload]).into_frames().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 5 * 1024 * 1024);
+        assert_eq!(frames[0].as_ptr(), address);
+    }
+
+    #[test]
+    fn replay_keeps_frame_boundaries_and_drops_empty_frames() {
+        let frames = Replay::new(vec![vec![1, 2], vec![3, 4, 5], vec![6]])
+            .into_frames()
+            .unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames, vec![vec![1, 2], vec![3, 4, 5], vec![6]]);
+    }
+
+    #[test]
+    fn replay_does_not_copy_or_retain_after_a_reply() {
+        let mut replay = Replay::new(vec![vec![1, 2, 3]]);
+        replay.next = 1;
+        replay.replied.set();
+        replay.discard_after_reply();
+        assert!(replay.saved.is_empty());
+        assert_eq!(replay.next, 0);
+        assert_eq!(replay.into_frames(), None);
     }
 }
