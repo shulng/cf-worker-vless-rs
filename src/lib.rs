@@ -1,5 +1,9 @@
 mod protocol;
-mod tunnel;
+mod relay;
+mod replay;
+mod response;
+mod runtime;
+mod transport;
 mod websocket;
 
 use web_sys::BinaryType;
@@ -36,7 +40,7 @@ async fn fetch(req: Request, _env: Env, ctx: Context) -> Result<Response> {
     }
 
     ctx.wait_until(async move {
-        let close_code = match tunnel::run(&server, early_data, fallback_host.as_deref()).await {
+        let close_code = match runtime::serve(&server, early_data, fallback_host.as_deref()).await {
             Ok(()) => 1000,
             Err(error) => {
                 worker::console_error!("VLESS tunnel: {}", error);

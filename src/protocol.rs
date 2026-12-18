@@ -1,4 +1,7 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{
+    fmt,
+    net::{Ipv4Addr, Ipv6Addr},
+};
 
 use base64::{
     alphabet,
@@ -17,7 +20,44 @@ pub(crate) struct Header<'a> {
     pub payload: &'a [u8],
 }
 
-pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, &'static str> {
+/// Errors caused by a VLESS request or its early-data encoding.
+#[derive(Debug)]
+pub(crate) enum ProtocolError {
+    UnsupportedCommand,
+    UnsupportedUdpPort,
+    InvalidAddressType,
+    EmptyHostname,
+    InvalidHostname,
+    InvalidEarlyData(DecodeError),
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedCommand => formatter.write_str("unsupported VLESS command"),
+            Self::UnsupportedUdpPort => {
+                formatter.write_str("UDP proxy only supports DNS on port 53")
+            }
+            Self::InvalidAddressType => formatter.write_str("invalid VLESS address type"),
+            Self::EmptyHostname => formatter.write_str("empty VLESS hostname"),
+            Self::InvalidHostname => formatter.write_str("invalid VLESS hostname"),
+            Self::InvalidEarlyData(error) => {
+                write!(formatter, "invalid VLESS early data: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidEarlyData(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, ProtocolError> {
     // Version, 16-byte UUID and option length precede the command.
     let Some(&option_len) = bytes.get(17) else {
         return Ok(None);
@@ -33,8 +73,8 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, &'static 
     let is_dns = match (*command, port) {
         (1, _) => false,
         (2, 53) => true,
-        (2, _) => return Err("UDP proxy only supports DNS on port 53"),
-        _ => return Err("unsupported VLESS command"),
+        (2, _) => return Err(ProtocolError::UnsupportedUdpPort),
+        _ => return Err(ProtocolError::UnsupportedCommand),
     };
 
     let (host, payload) = match address_type {
@@ -55,9 +95,9 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, &'static 
             // UTF-8 BOM when decoding the domain name.
             let host = host.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(host);
             if host.is_empty() {
-                return Err("empty VLESS hostname");
+                return Err(ProtocolError::EmptyHostname);
             }
-            let host = std::str::from_utf8(host).map_err(|_| "invalid VLESS hostname")?;
+            let host = std::str::from_utf8(host).map_err(|_| ProtocolError::InvalidHostname)?;
             (host.to_owned(), payload)
         }
         3 => {
@@ -66,7 +106,7 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, &'static 
             };
             (Ipv6Addr::from(*octets).to_string(), payload)
         }
-        _ => return Err("invalid VLESS address type"),
+        _ => return Err(ProtocolError::InvalidAddressType),
     };
 
     let destination = if is_dns {
@@ -92,7 +132,7 @@ pub(crate) fn early_data_subprotocol(value: &str) -> Option<&str> {
     .then_some(token)
 }
 
-pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, DecodeError> {
+pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
     const EARLY_DATA: GeneralPurpose = GeneralPurpose::new(
         &alphabet::STANDARD,
         GeneralPurposeConfig::new()
@@ -109,9 +149,11 @@ pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, DecodeError> {
         })
         .collect();
     if normalized.contains('=') && !normalized.len().is_multiple_of(4) {
-        return Err(DecodeError::InvalidPadding);
+        return Err(ProtocolError::InvalidEarlyData(DecodeError::InvalidPadding));
     }
-    EARLY_DATA.decode(normalized)
+    EARLY_DATA
+        .decode(normalized)
+        .map_err(ProtocolError::InvalidEarlyData)
 }
 
 pub(crate) fn dns_datagram(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -171,7 +213,10 @@ mod tests {
         let mut empty = vec![0; 17];
         empty.extend_from_slice(&[0, 1, 0, 80, 2, 3]);
         empty.extend_from_slice(b"\xEF\xBB\xBF");
-        assert_eq!(parse_header(&empty).err(), Some("empty VLESS hostname"));
+        assert!(matches!(
+            parse_header(&empty),
+            Err(ProtocolError::EmptyHostname)
+        ));
     }
 
     #[test]
@@ -180,7 +225,10 @@ mod tests {
             assert_eq!(decode_early_data(value).unwrap(), [0xfb, 0xff]);
         }
         assert!(decode_early_data("hello, world").is_err());
-        assert_eq!(decode_early_data("YQ="), Err(DecodeError::InvalidPadding));
+        assert!(matches!(
+            decode_early_data("YQ="),
+            Err(ProtocolError::InvalidEarlyData(DecodeError::InvalidPadding))
+        ));
     }
 
     #[test]

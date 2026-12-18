@@ -23,31 +23,9 @@ impl InputEnd {
     }
 }
 
-struct Queue<T> {
-    frames: VecDeque<T>,
-}
-
-impl<T> Default for Queue<T> {
-    fn default() -> Self {
-        Self {
-            frames: VecDeque::new(),
-        }
-    }
-}
-
-impl<T> Queue<T> {
-    fn push(&mut self, frame: T) {
-        self.frames.push_back(frame);
-    }
-
-    fn pop(&mut self) -> Option<T> {
-        self.frames.pop_front()
-    }
-}
-
 #[derive(Default)]
 struct State {
-    queue: Queue<Uint8Array>,
+    queue: VecDeque<Uint8Array>,
     end: Option<InputEnd>,
 }
 
@@ -56,7 +34,7 @@ impl State {
         if self.end.is_none() {
             self.end = Some(end);
             if matches!(end, InputEnd::Failed(_)) {
-                self.queue = Queue::default();
+                self.queue.clear();
             }
         }
     }
@@ -76,7 +54,7 @@ impl Shared {
         }
         let data = event.unchecked_into::<MessageEvent>().data();
         match data.dyn_into::<ArrayBuffer>() {
-            Ok(bytes) => state.queue.push(Uint8Array::new(&bytes)),
+            Ok(bytes) => state.queue.push_back(Uint8Array::new(&bytes)),
             Err(_) => state.finish(InputEnd::Failed("expected a binary WebSocket frame")),
         }
         drop(state);
@@ -131,7 +109,7 @@ impl<'a> Input<'a> {
     pub(crate) async fn next(&self) -> Result<Option<Vec<u8>>> {
         poll_fn(|cx| {
             let mut state = self.shared.state.borrow_mut();
-            if let Some(frame) = state.queue.pop() {
+            if let Some(frame) = state.queue.pop_front() {
                 return Poll::Ready(Ok(Some(frame.to_vec())));
             }
             if let Some(end) = state.end {
@@ -175,22 +153,5 @@ impl Drop for Input<'_> {
                 .target
                 .remove_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preserves_order_for_many_pending_frames() {
-        let mut queue = Queue::default();
-        for frame in 0..1024 {
-            queue.push(frame);
-        }
-        for frame in 0..1024 {
-            assert_eq!(queue.pop(), Some(frame));
-        }
-        assert_eq!(queue.pop(), None);
     }
 }
