@@ -1,6 +1,6 @@
 use std::{cell::RefCell, net::Ipv6Addr, pin::pin};
 
-use futures_util::future::{select, Either};
+use futures_util::future::{pending, select, Either};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use worker::{
     js_sys::Uint8Array, Error, Fetch, Headers, Method, Request, RequestInit, Result, Socket,
@@ -33,6 +33,7 @@ pub(crate) async fn run(
 
     let mut replies = Replies {
         ws,
+        input: &input,
         header: Some([header.version, 0]),
     };
     let payload_start = initial.len() - header.payload.len();
@@ -44,8 +45,8 @@ pub(crate) async fn run(
             match relay_tcp(&mut replies, &input, &host, port, initial, Some(&replay)).await {
                 TcpEnd::Client(result) => result,
                 TcpEnd::Upstream(result) => {
-                    if let Some(client) = input.end() {
-                        return client;
+                    if let Some(error) = input.failure() {
+                        return Err(error);
                     }
                     let bytes = match replay.into_inner() {
                         Replay::Buffered(bytes) => bytes,
@@ -60,7 +61,7 @@ pub(crate) async fn run(
         }
         Destination::Dns => {
             match select(
-                pin!(input.wait_for_end(true)),
+                pin!(input.wait_for_failure()),
                 pin!(relay_dns(&mut replies, &input, initial)),
             )
             .await
@@ -73,10 +74,20 @@ pub(crate) async fn run(
 
 struct Replies<'a> {
     ws: &'a WebSocket,
+    input: &'a Input<'a>,
     header: Option<[u8; 2]>,
 }
 
 impl Replies<'_> {
+    fn send_frame(&self, frame: &[u8]) -> Result<()> {
+        // A client-initiated close cannot receive more frames. The upstream
+        // socket still has to be drained and closed gracefully in that case.
+        if !self.input.is_closed() {
+            self.ws.send_with_bytes(frame)?;
+        }
+        Ok(())
+    }
+
     fn send(&mut self, mut payload: &[u8]) -> Result<()> {
         if let Some(header) = self.header.take() {
             let first_len = payload.len().min(MAX_RESPONSE_MESSAGE_BYTES - header.len());
@@ -84,11 +95,11 @@ impl Replies<'_> {
             let mut frame = Vec::with_capacity(header.len() + first.len());
             frame.extend_from_slice(&header);
             frame.extend_from_slice(first);
-            self.ws.send_with_bytes(frame)?;
+            self.send_frame(&frame)?;
             payload = remaining;
         }
         for chunk in payload.chunks(MAX_RESPONSE_MESSAGE_BYTES) {
-            self.ws.send_with_bytes(chunk)?;
+            self.send_frame(chunk)?;
         }
         Ok(())
     }
@@ -133,7 +144,7 @@ async fn connect_tcp(
     let mut socket = Socket::builder()
         .connect(hostname, port)
         .map_err(|error| TcpEnd::Upstream(Err(error)))?;
-    let end = match select(pin!(input.wait_for_end(true)), pin!(socket.opened())).await {
+    let end = match select(pin!(input.wait_for_failure()), pin!(socket.opened())).await {
         Either::Left((result, _)) => Some(TcpEnd::Client(result)),
         Either::Right((Err(error), _)) => Some(TcpEnd::Upstream(Err(error))),
         Either::Right((Ok(_), _)) => None,
@@ -190,7 +201,7 @@ async fn relay_tcp(
                 Either::Left((result, _)) | Either::Right((result, _)) => result,
             }
         };
-        match select(pin!(input.wait_for_end(false)), pin!(transfer)).await {
+        match select(pin!(input.wait_for_failure()), pin!(transfer)).await {
             Either::Left((result, _)) => TcpEnd::Client(result),
             Either::Right((result, _)) => result,
         }
@@ -212,9 +223,18 @@ async fn upload_tcp(
     loop {
         let bytes = match input.next().await {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return TcpEnd::Client(Ok(())),
+            Ok(None) => {
+                // A clean close ends only the uplink. Forward FIN so a response
+                // after request EOF can arrive, then keep reading until upstream ends.
+                if let Err(error) = writer.shutdown().await {
+                    return TcpEnd::Upstream(Err(error.into()));
+                }
+                return pending::<TcpEnd>().await;
+            }
             Err(error) => return TcpEnd::Client(Err(error)),
         };
+        // Record the whole frame before writing: a partial write may still
+        // reach the first upstream, but the fallback needs the complete frame.
         if let Some(replay) = replay {
             replay.borrow_mut().remember(&bytes);
         }

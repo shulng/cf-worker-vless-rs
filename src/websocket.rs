@@ -143,16 +143,23 @@ impl<'a> Input<'a> {
         .await
     }
 
-    pub(crate) fn end(&self) -> Option<Result<()>> {
-        self.shared.state.borrow().end.map(InputEnd::result)
+    /// Returns a transport error, if any. A clean close is not a failure:
+    /// already queued messages and in-flight work must still be allowed to finish.
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(self.shared.state.borrow().end, Some(InputEnd::Closed))
     }
 
-    pub(crate) async fn wait_for_end(&self, include_clean_close: bool) -> Result<()> {
+    pub(crate) fn failure(&self) -> Option<Error> {
+        match self.shared.state.borrow().end {
+            Some(InputEnd::Failed(message)) => Some(Error::from(message)),
+            Some(InputEnd::Closed) | None => None,
+        }
+    }
+
+    pub(crate) async fn wait_for_failure(&self) -> Result<()> {
         poll_fn(|cx| {
-            if let Some(end) = self.shared.state.borrow().end {
-                if include_clean_close || matches!(end, InputEnd::Failed(_)) {
-                    return Poll::Ready(end.result());
-                }
+            if matches!(self.shared.state.borrow().end, Some(InputEnd::Failed(_))) {
+                return Poll::Ready(Err(self.failure().expect("input failed")));
             }
             self.shared.ready.register(cx.waker());
             Poll::Pending

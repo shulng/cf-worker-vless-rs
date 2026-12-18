@@ -51,6 +51,9 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, &'static 
             let Some((host, payload)) = address.split_at_checked(usize::from(length)) else {
                 return Ok(None);
             };
+            // TextDecoder (used by the original worker) removes one leading
+            // UTF-8 BOM when decoding the domain name.
+            let host = host.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(host);
             if host.is_empty() {
                 return Err("empty VLESS hostname");
             }
@@ -150,6 +153,25 @@ mod tests {
         assert!(matches!(header.destination, Destination::Dns));
         request[20] = 54;
         assert!(parse_header(&request).is_err());
+    }
+
+    #[test]
+    fn decodes_domain_names_like_text_decoder() {
+        let mut request = vec![0; 17];
+        request.extend_from_slice(&[0, 1, 0, 80, 2, 12]);
+        request.extend_from_slice(b"\xEF\xBB\xBFlocalhost");
+        request.extend_from_slice(b"payload");
+        let header = parse_header(&request).unwrap().unwrap();
+        let Destination::Tcp { host, port } = header.destination else {
+            panic!("expected a TCP destination");
+        };
+        assert_eq!((host.as_str(), port), ("localhost", 80));
+        assert_eq!(header.payload, b"payload");
+
+        let mut empty = vec![0; 17];
+        empty.extend_from_slice(&[0, 1, 0, 80, 2, 3]);
+        empty.extend_from_slice(b"\xEF\xBB\xBF");
+        assert_eq!(parse_header(&empty).err(), Some("empty VLESS hostname"));
     }
 
     #[test]
