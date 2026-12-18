@@ -2,7 +2,7 @@ use crate::transport::{FrameSink, TunnelError};
 
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
 
-/// VLESS response framing and ownership of its output sink. It preserves the
+/// response framing and ownership of its output sink. It preserves the
 /// caller's payload boundaries and splits only to meet the 4096-byte limit.
 /// The two-byte response header is emitted once; an optional two-byte prefix
 /// (the DNS datagram length) belongs only to the current payload.

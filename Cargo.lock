@@ -38,17 +38,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
-name = "cf-worker-vless-rs"
-version = "0.1.0"
-dependencies = [
- "base64",
- "futures-util",
- "tokio",
- "web-sys",
- "worker",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -580,6 +569,17 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+
+[[package]]
+name = "vlrs"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures-util",
+ "tokio",
+ "web-sys",
+ "worker",
+]
 
 [[package]]
 name = "wasm-bindgen"

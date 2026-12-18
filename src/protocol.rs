@@ -20,7 +20,7 @@ pub(crate) struct Header<'a> {
     pub payload: &'a [u8],
 }
 
-/// Errors caused by a VLESS request or its early-data encoding.
+/// Errors caused by a request or its early-data encoding.
 #[derive(Debug)]
 pub(crate) enum ProtocolError {
     UnsupportedCommand,
@@ -34,15 +34,15 @@ pub(crate) enum ProtocolError {
 impl fmt::Display for ProtocolError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedCommand => formatter.write_str("unsupported VLESS command"),
+            Self::UnsupportedCommand => formatter.write_str("unsupported command"),
             Self::UnsupportedUdpPort => {
                 formatter.write_str("UDP proxy only supports DNS on port 53")
             }
-            Self::InvalidAddressType => formatter.write_str("invalid VLESS address type"),
-            Self::EmptyHostname => formatter.write_str("empty VLESS hostname"),
-            Self::InvalidHostname => formatter.write_str("invalid VLESS hostname"),
+            Self::InvalidAddressType => formatter.write_str("invalid address type"),
+            Self::EmptyHostname => formatter.write_str("empty hostname"),
+            Self::InvalidHostname => formatter.write_str("invalid hostname"),
             Self::InvalidEarlyData(error) => {
-                write!(formatter, "invalid VLESS early data: {error}")
+                write!(formatter, "invalid early data: {error}")
             }
         }
     }

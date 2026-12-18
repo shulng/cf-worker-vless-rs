@@ -1,6 +1,6 @@
-name = "cf-worker-vless-rs"
+name = "vlrs"
 main = "build/index.js"
-compatibility_date = "2026-12-15"
+compatibility_date = "2026-12-16"
 
 [build]
 command = "cargo install -q \"worker-build@^0.9\" && worker-build --release --panic-unwind"

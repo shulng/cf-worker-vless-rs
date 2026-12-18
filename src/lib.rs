@@ -43,7 +43,7 @@ async fn fetch(req: Request, _env: Env, ctx: Context) -> Result<Response> {
         let close_code = match runtime::serve(&server, early_data, fallback_host.as_deref()).await {
             Ok(()) => 1000,
             Err(error) => {
-                worker::console_error!("VLESS tunnel: {}", error);
+                worker::console_error!("tunnel: {}", error);
                 1011
             }
         };

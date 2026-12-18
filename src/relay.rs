@@ -189,7 +189,7 @@ where
     }
 }
 
-/// Resolves the first complete VLESS header before dispatching the destination.
+/// Resolves the first complete header before dispatching the destination.
 /// Early data and subsequent WebSocket frames share the same byte stream.
 pub(crate) async fn run<I, S, C, D>(
     input: &I,

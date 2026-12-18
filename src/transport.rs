@@ -19,7 +19,7 @@ impl fmt::Display for TunnelError {
             Self::Protocol(error) => error.fmt(formatter),
             Self::Transport(message) => formatter.write_str(message),
             Self::DnsResponseTooLarge => {
-                formatter.write_str("DoH response exceeds the VLESS datagram size")
+                formatter.write_str("DoH response exceeds the datagram size")
             }
         }
     }

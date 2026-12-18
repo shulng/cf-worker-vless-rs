@@ -1,5 +1,5 @@
 [package]
-name = "cf-worker-vless-rs"
+name = "vlrs"
 version = "0.1.0"
 edition = "2021"
 authors = ["shulng <1668589925@qq.com>"]
