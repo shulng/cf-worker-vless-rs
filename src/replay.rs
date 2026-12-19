@@ -1,12 +1,15 @@
+//! Uplink replay buffer for the single fallback connection.
+
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 use futures_util::task::AtomicWaker;
 
 use crate::transport::wait_until_set;
 
-/// Lets the download half wake an idle upload and release the replay buffer.
-/// Setting the signal never discards unsent data; the writer commits each
-/// completed write so a cancelled write is retried in full.
+/// Lets the download half wake an idle upload and stop retaining new frames.
+/// Frames already accepted are still delivered; setting the signal never
+/// discards unsent data. The writer commits each completed write so a
+/// cancelled write is retried in full.
 #[derive(Default)]
 pub(crate) struct ReplySignal {
     set: Cell<bool>,
@@ -24,7 +27,7 @@ impl ReplySignal {
     }
 
     pub(crate) async fn wait(&self) {
-        wait_until_set(&self.set, &self.waker).await
+        wait_until_set(&self.set, &self.waker).await;
     }
 }
 
@@ -54,24 +57,30 @@ impl Replay {
         self.replied.is_replied()
     }
 
-    /// Returns the next frame not yet written. A reply releases the entire queue.
+    /// Returns the next frame not yet written, including frames accepted before
+    /// a reply. Once a reply was observed and every accepted frame is written,
+    /// the queue is released.
     pub(crate) fn front(&mut self) -> Option<&[u8]> {
+        if self.written < self.saved.len() {
+            return self.saved.get(self.written).map(Vec::as_slice);
+        }
         if self.is_replied() {
             self.saved.clear();
             self.written = 0;
-            return None;
         }
-        self.saved.get(self.written).map(Vec::as_slice)
+        None
     }
 
     /// Marks the front frame as written only after its entire payload was sent.
-    /// Written frames remain available for fallback until the peer replies.
+    /// Written frames remain available for fallback until the peer replies;
+    /// after a reply, the queue is released once all accepted frames are written.
     pub(crate) fn commit(&mut self) {
-        if self.is_replied() {
+        if self.written < self.saved.len() {
+            self.written += 1;
+        }
+        if self.is_replied() && self.written == self.saved.len() {
             self.saved.clear();
             self.written = 0;
-        } else {
-            self.written += 1;
         }
     }
 
@@ -105,7 +114,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reply_releases_the_queue_while_written_frames_remain_replayable() {
+    fn written_frames_remain_replayable_before_a_reply() {
         let mut replay = Replay::new(vec![vec![1, 2], vec![3, 4], vec![5]]);
         assert_eq!(replay.front(), Some(&[1, 2][..]));
         replay.commit();
@@ -125,7 +134,27 @@ mod tests {
         let mut replay = Replay::new(vec![vec![1, 2], vec![3, 4], vec![5]]);
         replay.commit();
         replay.signal().mark_replied();
+        assert_eq!(replay.front(), Some(&[3, 4][..]));
+        assert_eq!(replay.saved.len(), 3);
+        replay.commit();
+        assert_eq!(replay.front(), Some(&[5][..]));
+        replay.commit();
         assert_eq!(replay.front(), None);
+        assert!(replay.saved.is_empty());
+        assert!(replay.into_frames().is_none());
+    }
+
+    #[test]
+    fn reply_before_first_write_still_delivers_accepted_frames() {
+        let mut replay = Replay::new(vec![vec![1, 2], vec![3, 4]]);
+        replay.signal().mark_replied();
+        assert_eq!(replay.front(), Some(&[1, 2][..]));
+        replay.commit();
+        assert_eq!(replay.front(), Some(&[3, 4][..]));
+        replay.commit();
+        assert_eq!(replay.front(), None);
+        assert!(replay.saved.is_empty());
+        assert_eq!(replay.retain(vec![9]), Err(vec![9]));
         assert!(replay.into_frames().is_none());
     }
 
@@ -167,8 +196,9 @@ mod tests {
     #[test]
     fn backlog_accepts_more_than_256_frames_and_4_mib() {
         let mut replay = Replay::new(vec![]);
-        for index in 0..257 {
-            assert!(replay.retain(vec![index as u8; 20 * 1024]).is_ok());
+        for index in 0..257u16 {
+            let fill = u8::try_from(index % 256).expect("value fits in u8");
+            assert!(replay.retain(vec![fill; 20 * 1024]).is_ok());
         }
         assert_eq!(replay.saved.len(), 257);
         assert!(replay.saved.iter().map(Vec::len).sum::<usize>() > 4 * 1024 * 1024);

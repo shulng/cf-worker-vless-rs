@@ -1,9 +1,11 @@
+//! VLESS response framing over WebSocket messages.
+
 use crate::transport::{FrameSink, TunnelError};
 
-const MAX_RESPONSE_MESSAGE_BYTES: usize = 4 * 1024;
+const MAX_RESPONSE_MESSAGE_BYTES: usize = 16 * 1024;
 
-/// response framing and ownership of its output sink. It preserves the
-/// caller's payload boundaries and splits only to meet the 4096-byte limit.
+/// Response framing and ownership of its output sink. It preserves the
+/// caller's payload boundaries and splits only to meet the 16 KiB limit.
 /// The two-byte response header is emitted once; an optional two-byte prefix
 /// (the DNS datagram length) belongs only to the current payload.
 #[derive(Debug)]
@@ -20,7 +22,7 @@ impl<S: FrameSink> ResponseFrames<S> {
         }
     }
 
-    /// Sends one payload, with every frame at most 4096 bytes. Header and
+    /// Sends one payload, with every frame at most 16 KiB. Header and
     /// prefix share a stack buffer with the first payload chunk, avoiding
     /// a heap allocation on the response hot path.
     pub(crate) fn send(
@@ -89,21 +91,26 @@ mod tests {
             collect(&mut frames, None, b"abc"),
             [b"\x03\x00abc".to_vec()]
         );
-        let payload: Vec<u8> = (0..5000).map(|value| value as u8).collect();
+        let payload_len = MAX_RESPONSE_MESSAGE_BYTES + 5000;
+        let payload: Vec<u8> = (0..payload_len)
+            .map(|value| u8::try_from(value % 256).expect("value fits in u8"))
+            .collect();
         let emitted = collect(&mut frames, None, &payload);
         assert_eq!(emitted.len(), 2);
         assert_eq!(emitted[0].len(), MAX_RESPONSE_MESSAGE_BYTES);
-        assert_eq!(emitted[1].len(), 5000 - MAX_RESPONSE_MESSAGE_BYTES);
-        assert!(emitted
-            .iter()
-            .all(|frame| !frame.is_empty() && frame.len() <= MAX_RESPONSE_MESSAGE_BYTES));
+        assert_eq!(emitted[1].len(), payload_len - MAX_RESPONSE_MESSAGE_BYTES);
+        assert!(
+            emitted
+                .iter()
+                .all(|frame| !frame.is_empty() && frame.len() <= MAX_RESPONSE_MESSAGE_BYTES)
+        );
         assert_eq!(emitted.concat(), payload);
     }
 
     #[test]
     fn dns_length_prefix_applies_only_to_its_own_payload() {
         let mut frames = frames(5);
-        let payload = vec![0xaa; 5000];
+        let payload = vec![0xaa; MAX_RESPONSE_MESSAGE_BYTES + 5000];
         let first = collect(&mut frames, Some([0x13, 0x88]), &payload);
         assert_eq!(&first[0][..4], &[5, 0, 0x13, 0x88]);
         assert_eq!(first[0].len(), MAX_RESPONSE_MESSAGE_BYTES);
@@ -120,7 +127,7 @@ mod tests {
     fn empty_payloads_still_emit_the_header_or_prefix() {
         let mut frames = frames(1);
         assert_eq!(collect(&mut frames, None, b""), [vec![1, 0]]);
-        assert!(collect(&mut frames, None, b"").is_empty());
+        assert_eq!(collect(&mut frames, None, b""), Vec::<Vec<u8>>::new());
         assert_eq!(collect(&mut frames, Some([0, 0]), b""), [vec![0, 0]]);
     }
 
@@ -138,8 +145,9 @@ mod tests {
             }
         }
         let mut frames = ResponseFrames::new(1, RejectSecond(0));
+        let payload = vec![0u8; MAX_RESPONSE_MESSAGE_BYTES + 5000];
         assert!(
-            matches!(frames.send(None, &[0; 5000]), Err(TunnelError::Transport(message)) if message == "closed")
+            matches!(frames.send(None, &payload), Err(TunnelError::Transport(message)) if message == "closed")
         );
         assert_eq!(frames.sink.0, 2);
     }

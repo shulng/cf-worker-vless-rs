@@ -1,33 +1,59 @@
+//! VLESS request header parsing and early-data decoding.
+
 use std::{
     fmt,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 use base64::{
-    alphabet,
+    DecodeError, Engine, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
-    DecodeError, Engine,
 };
 
+/// Destination requested by a VLESS request header.
 pub(crate) enum Destination {
+    /// TCP connection to the given host and port.
     Tcp { host: String, port: u16 },
+    /// UDP port 53 DNS query forwarded as `DoH`.
     Dns,
 }
 
-pub(crate) struct Header<'a> {
+/// Parsed VLESS request header with a borrowed payload slice.
+pub(crate) struct Header<'src> {
     pub version: u8,
     pub destination: Destination,
-    pub payload: &'a [u8],
+    pub payload: &'src [u8],
+}
+
+/// Parsed address that is formatted into a host string only for TCP targets.
+enum Host<'src> {
+    Ip(IpAddr),
+    Domain(&'src str),
+}
+
+impl Host<'_> {
+    fn into_string(self) -> String {
+        match self {
+            Self::Ip(address) => address.to_string(),
+            Self::Domain(domain) => domain.to_owned(),
+        }
+    }
 }
 
 /// Errors caused by a request or its early-data encoding.
 #[derive(Debug)]
 pub(crate) enum ProtocolError {
+    /// Command byte is neither TCP (1) nor UDP (2).
     UnsupportedCommand,
+    /// UDP is only accepted for DNS on port 53.
     UnsupportedUdpPort,
+    /// Address type is not IPv4 (1), domain (2) or IPv6 (3).
     InvalidAddressType,
+    /// Domain name decoded to an empty string.
     EmptyHostname,
+    /// Domain name is not valid UTF-8.
     InvalidHostname,
+    /// Base64 early data is malformed.
     InvalidEarlyData(DecodeError),
 }
 
@@ -77,12 +103,35 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, ProtocolE
         _ => return Err(ProtocolError::UnsupportedCommand),
     };
 
-    let (host, payload) = match address_type {
+    let Some((host, payload)) = parse_address(address, *address_type)? else {
+        return Ok(None);
+    };
+
+    let destination = if is_dns {
+        Destination::Dns
+    } else {
+        Destination::Tcp {
+            host: host.into_string(),
+            port,
+        }
+    };
+    Ok(Some(Header {
+        version: bytes[0],
+        destination,
+        payload,
+    }))
+}
+
+fn parse_address(
+    address: &[u8],
+    address_type: u8,
+) -> Result<Option<(Host<'_>, &[u8])>, ProtocolError> {
+    let parsed = match address_type {
         1 => {
             let Some((octets, payload)) = address.split_first_chunk::<4>() else {
                 return Ok(None);
             };
-            (Ipv4Addr::from(*octets).to_string(), payload)
+            (Host::Ip(IpAddr::V4(Ipv4Addr::from(*octets))), payload)
         }
         2 => {
             let Some((&length, address)) = address.split_first() else {
@@ -98,38 +147,17 @@ pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, ProtocolE
                 return Err(ProtocolError::EmptyHostname);
             }
             let host = std::str::from_utf8(host).map_err(|_| ProtocolError::InvalidHostname)?;
-            (host.to_owned(), payload)
+            (Host::Domain(host), payload)
         }
         3 => {
             let Some((octets, payload)) = address.split_first_chunk::<16>() else {
                 return Ok(None);
             };
-            (Ipv6Addr::from(*octets).to_string(), payload)
+            (Host::Ip(IpAddr::V6(Ipv6Addr::from(*octets))), payload)
         }
         _ => return Err(ProtocolError::InvalidAddressType),
     };
-
-    let destination = if is_dns {
-        Destination::Dns
-    } else {
-        Destination::Tcp { host, port }
-    };
-    Ok(Some(Header {
-        version: bytes[0],
-        destination,
-        payload,
-    }))
-}
-
-pub(crate) fn early_data_subprotocol(value: &str) -> Option<&str> {
-    let token = value.trim_matches([' ', '\t']);
-    // A subprotocol must be a single HTTP token. Padding and '/' are only valid as raw early data.
-    (!token.is_empty()
-        && token.len() % 4 != 1
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'_')))
-    .then_some(token)
+    Ok(Some(parsed))
 }
 
 pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
@@ -139,16 +167,16 @@ pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
             .with_decode_padding_mode(DecodePaddingMode::Indifferent)
             .with_decode_allow_trailing_bits(true),
     );
-    let normalized: String = value
-        .chars()
-        .filter_map(|ch| match ch {
-            '-' => Some('+'),
-            '_' => Some('/'),
-            '\t' | '\n' | '\x0c' | '\r' | ' ' => None,
-            _ => Some(ch),
-        })
-        .collect();
-    if normalized.contains('=') && !normalized.len().is_multiple_of(4) {
+    let mut normalized = Vec::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'-' => normalized.push(b'+'),
+            b'_' => normalized.push(b'/'),
+            b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' => {}
+            _ => normalized.push(byte),
+        }
+    }
+    if normalized.contains(&b'=') && !normalized.len().is_multiple_of(4) {
         return Err(ProtocolError::InvalidEarlyData(DecodeError::InvalidPadding));
     }
     EARLY_DATA
@@ -195,6 +223,17 @@ mod tests {
         assert!(matches!(header.destination, Destination::Dns));
         request[20] = 54;
         assert!(parse_header(&request).is_err());
+    }
+
+    #[test]
+    fn parses_dns_domain_without_changing_payload() {
+        let mut request = vec![0; 17];
+        request.extend_from_slice(&[0, 2, 0, 53, 2, 7]);
+        request.extend_from_slice(b"example");
+        request.extend_from_slice(b"dnsdata");
+        let header = parse_header(&request).unwrap().unwrap();
+        assert!(matches!(header.destination, Destination::Dns));
+        assert_eq!(header.payload, b"dnsdata");
     }
 
     #[test]
@@ -251,14 +290,6 @@ mod tests {
     }
 
     #[test]
-    fn selects_only_a_single_valid_early_data_subprotocol() {
-        assert_eq!(early_data_subprotocol(" -_8	"), Some("-_8"));
-        for value in ["", "-", "-_8=", "+/8", "a b", "YWJj, ZGVm"] {
-            assert_eq!(early_data_subprotocol(value), None);
-        }
-    }
-
-    #[test]
     fn preserves_partial_dns_datagrams() {
         let data = [0, 3, 1, 2, 3, 0, 1, 4];
         for length in 0..5 {
@@ -268,6 +299,6 @@ mod tests {
         assert_eq!(first, [1, 2, 3]);
         let (second, remaining) = dns_datagram(remaining).unwrap();
         assert_eq!(second, [4]);
-        assert!(remaining.is_empty());
+        assert_eq!(remaining, &[] as &[u8]);
     }
 }

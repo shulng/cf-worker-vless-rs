@@ -1,16 +1,20 @@
+//! WebSocket event adapter that turns browser events into an async frame stream.
+
 use std::{cell::RefCell, collections::VecDeque, rc::Rc, task::Poll};
 
 use futures_util::{future::poll_fn, task::AtomicWaker};
 use web_sys::{Event, EventTarget, MessageEvent};
 use worker::{
-    js_sys::{ArrayBuffer, Uint8Array},
-    wasm_bindgen::{closure::Closure, JsCast},
     Error, Result, WebSocket,
+    js_sys::{ArrayBuffer, Uint8Array},
+    wasm_bindgen::{JsCast, closure::Closure},
 };
 
 #[derive(Clone, Copy)]
 enum InputEnd {
+    /// The peer closed the socket cleanly.
     Closed,
+    /// The transport reported an error.
     Failed(&'static str),
 }
 
@@ -25,7 +29,7 @@ impl InputEnd {
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<Uint8Array>,
+    queue: VecDeque<Vec<u8>>,
     end: Option<InputEnd>,
 }
 
@@ -48,13 +52,16 @@ struct Shared {
 
 impl Shared {
     fn receive(&self, event: Event) {
-        let mut state = self.state.borrow_mut();
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .expect("WebSocket state is never borrowed across callbacks");
         if state.end.is_some() {
             return;
         }
         let data = event.unchecked_into::<MessageEvent>().data();
         match data.dyn_into::<ArrayBuffer>() {
-            Ok(bytes) => state.queue.push_back(Uint8Array::new(&bytes)),
+            Ok(bytes) => state.queue.push_back(Uint8Array::new(&bytes).to_vec()),
             Err(_) => state.finish(InputEnd::Failed("expected a binary WebSocket frame")),
         }
         drop(state);
@@ -62,30 +69,33 @@ impl Shared {
     }
 
     fn finish(&self, end: InputEnd) {
-        self.state.borrow_mut().finish(end);
+        self.state
+            .try_borrow_mut()
+            .expect("WebSocket state is never borrowed across callbacks")
+            .finish(end);
         self.ready.wake();
     }
 }
 
 type EventListener = (&'static str, Closure<dyn FnMut(Event)>);
 
-pub(crate) struct Input<'a> {
-    target: &'a EventTarget,
+pub(crate) struct Input<'sock> {
+    target: &'sock EventTarget,
     shared: Rc<Shared>,
     listeners: Vec<EventListener>,
 }
 
-impl<'a> Input<'a> {
-    pub(crate) fn listen(socket: &'a WebSocket) -> Result<Self> {
+impl<'sock> Input<'sock> {
+    pub(crate) fn listen(socket: &'sock WebSocket) -> Result<Self> {
         let mut input = Self {
             target: socket.as_ref().as_ref(),
             shared: Rc::new(Shared::default()),
             listeners: Vec::with_capacity(3),
         };
-        input.add_listener("message", |shared, event| shared.receive(event))?;
+        input.add_listener("message", Shared::receive)?;
         input.add_listener("close", |shared, _| shared.finish(InputEnd::Closed))?;
         input.add_listener("error", |shared, _| {
-            shared.finish(InputEnd::Failed("WebSocket receive error"))
+            shared.finish(InputEnd::Failed("WebSocket receive error"));
         })?;
         Ok(input)
     }
@@ -108,9 +118,13 @@ impl<'a> Input<'a> {
 
     pub(crate) async fn next(&self) -> Result<Option<Vec<u8>>> {
         poll_fn(|cx| {
-            let mut state = self.shared.state.borrow_mut();
+            let mut state = self
+                .shared
+                .state
+                .try_borrow_mut()
+                .expect("WebSocket state is never borrowed across callbacks");
             if let Some(frame) = state.queue.pop_front() {
-                return Poll::Ready(Ok(Some(frame.to_vec())));
+                return Poll::Ready(Ok(Some(frame)));
             }
             if let Some(end) = state.end {
                 return Poll::Ready(end.result().map(|()| None));
@@ -124,11 +138,21 @@ impl<'a> Input<'a> {
     /// Returns a transport error, if any. A clean close is not a failure:
     /// already queued messages and in-flight work must still be allowed to finish.
     pub(crate) fn is_closed(&self) -> bool {
-        matches!(self.shared.state.borrow().end, Some(InputEnd::Closed))
+        let state = self
+            .shared
+            .state
+            .try_borrow()
+            .expect("WebSocket state is never borrowed across callbacks");
+        matches!(state.end, Some(InputEnd::Closed))
     }
 
     pub(crate) fn failure(&self) -> Option<Error> {
-        match self.shared.state.borrow().end {
+        let state = self
+            .shared
+            .state
+            .try_borrow()
+            .expect("WebSocket state is never borrowed across callbacks");
+        match state.end {
             Some(InputEnd::Failed(message)) => Some(Error::from(message)),
             Some(InputEnd::Closed) | None => None,
         }
@@ -136,13 +160,37 @@ impl<'a> Input<'a> {
 
     pub(crate) async fn wait_for_failure(&self) -> Result<()> {
         poll_fn(|cx| {
-            if matches!(self.shared.state.borrow().end, Some(InputEnd::Failed(_))) {
-                return Poll::Ready(Err(self.failure().expect("input failed")));
+            let state = self
+                .shared
+                .state
+                .try_borrow()
+                .expect("WebSocket state is never borrowed across callbacks");
+            if let Some(InputEnd::Failed(message)) = state.end {
+                drop(state);
+                return Poll::Ready(Err(Error::from(message)));
             }
             self.shared.ready.register(cx.waker());
             Poll::Pending
         })
         .await
+    }
+
+    /// Resolves when the peer closes the socket cleanly; a transport error
+    /// never resolves it.
+    pub(crate) async fn wait_for_close(&self) {
+        poll_fn(|cx| {
+            let state = self
+                .shared
+                .state
+                .try_borrow()
+                .expect("WebSocket state is never borrowed across callbacks");
+            if matches!(state.end, Some(InputEnd::Closed)) {
+                return Poll::Ready(());
+            }
+            self.shared.ready.register(cx.waker());
+            Poll::Pending
+        })
+        .await;
     }
 }
 

@@ -1,11 +1,19 @@
 [package]
 name = "vlrs"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
+rust-version = "1.100.1"
 authors = ["shulng <1668589925@qq.com>"]
 
 [lib]
 crate-type = ["cdylib"]
+
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
 
 [dependencies]
 base64 = "0.22"
