@@ -135,39 +135,22 @@ impl<'sock> Input<'sock> {
         .await
     }
 
-    /// Returns a transport error, if any. A clean close is not a failure:
-    /// already queued messages and in-flight work must still be allowed to finish.
-    pub(crate) fn is_closed(&self) -> bool {
-        let state = self
-            .shared
+    fn terminal_state(&self) -> Option<InputEnd> {
+        self.shared
             .state
             .try_borrow()
-            .expect("WebSocket state is never borrowed across callbacks");
-        matches!(state.end, Some(InputEnd::Closed))
+            .expect("WebSocket state is never borrowed across callbacks")
+            .end
     }
 
-    pub(crate) fn failure(&self) -> Option<Error> {
-        let state = self
-            .shared
-            .state
-            .try_borrow()
-            .expect("WebSocket state is never borrowed across callbacks");
-        match state.end {
-            Some(InputEnd::Failed(message)) => Some(Error::from(message)),
-            Some(InputEnd::Closed) | None => None,
-        }
-    }
-
-    pub(crate) async fn wait_for_failure(&self) -> Result<()> {
+    async fn wait_for_matching_end(
+        &self,
+        matches: impl Fn(Option<InputEnd>) -> bool,
+    ) -> Option<InputEnd> {
         poll_fn(|cx| {
-            let state = self
-                .shared
-                .state
-                .try_borrow()
-                .expect("WebSocket state is never borrowed across callbacks");
-            if let Some(InputEnd::Failed(message)) = state.end {
-                drop(state);
-                return Poll::Ready(Err(Error::from(message)));
+            let end = self.terminal_state();
+            if matches(end) {
+                return Poll::Ready(end);
             }
             self.shared.ready.register(cx.waker());
             Poll::Pending
@@ -175,22 +158,30 @@ impl<'sock> Input<'sock> {
         .await
     }
 
+    /// Returns a transport error, if any. A clean close is not a failure:
+    /// already queued messages and in-flight work must still be allowed to finish.
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(self.terminal_state(), Some(InputEnd::Closed))
+    }
+
+    pub(crate) fn failure(&self) -> Option<Error> {
+        match self.terminal_state() {
+            Some(InputEnd::Failed(message)) => Some(Error::from(message)),
+            Some(InputEnd::Closed) | None => None,
+        }
+    }
+
+    pub(crate) async fn wait_for_failure(&self) -> Result<()> {
+        self.wait_for_matching_end(|end| matches!(end, Some(InputEnd::Failed(_))))
+            .await
+            .map_or(Ok(()), InputEnd::result)
+    }
+
     /// Resolves when the peer closes the socket cleanly; a transport error
     /// never resolves it.
     pub(crate) async fn wait_for_close(&self) {
-        poll_fn(|cx| {
-            let state = self
-                .shared
-                .state
-                .try_borrow()
-                .expect("WebSocket state is never borrowed across callbacks");
-            if matches!(state.end, Some(InputEnd::Closed)) {
-                return Poll::Ready(());
-            }
-            self.shared.ready.register(cx.waker());
-            Poll::Pending
-        })
-        .await;
+        self.wait_for_matching_end(|end| matches!(end, Some(InputEnd::Closed)))
+            .await;
     }
 }
 
