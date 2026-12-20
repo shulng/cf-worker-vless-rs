@@ -192,6 +192,47 @@ where
     }
 }
 
+async fn relay_tcp_with_fallback<I, S, C>(
+    input: &I,
+    replies: &mut ResponseFrames<S>,
+    connector: &C,
+    host: &str,
+    port: u16,
+    initial: Vec<Vec<u8>>,
+    fallback_host: Option<&str>,
+) -> Result<(), TunnelError>
+where
+    I: FrameInput + ?Sized,
+    S: FrameSink,
+    C: Connector,
+{
+    let (end, frames) = relay_tcp(input, replies, connector, host, port, initial, true).await;
+    let TcpEnd::Upstream(error) = end else {
+        return end.into_result();
+    };
+    if let Some(error) = input.failure() {
+        return Err(error);
+    }
+    if input.is_closed() {
+        return error.map_or(Ok(()), Err);
+    }
+    let Some(frames) = frames else {
+        return error.map_or(Ok(()), Err);
+    };
+    relay_tcp(
+        input,
+        replies,
+        connector,
+        fallback_host.unwrap_or(host),
+        port,
+        frames,
+        false,
+    )
+    .await
+    .0
+    .into_result()
+}
+
 /// Resolves the first complete header before dispatching the destination.
 /// Early data and subsequent WebSocket frames share the same byte stream.
 pub(crate) async fn run<I, S, C, D>(
@@ -225,36 +266,16 @@ where
     }
     match destination {
         crate::protocol::Destination::Tcp { host, port } => {
-            match relay_tcp(
+            relay_tcp_with_fallback(
                 input,
                 &mut replies,
                 connector,
                 &host,
                 port,
                 vec![initial],
-                true,
+                fallback_host,
             )
             .await
-            {
-                (TcpEnd::Client(error), _) => Err(error),
-                (TcpEnd::ClientClosed, _) => Ok(()),
-                (TcpEnd::Upstream(error), frames) => {
-                    if let Some(error) = input.failure() {
-                        return Err(error);
-                    }
-                    if input.is_closed() {
-                        return error.map_or(Ok(()), Err);
-                    }
-                    let Some(frames) = frames else {
-                        return error.map_or(Ok(()), Err);
-                    };
-                    let host = fallback_host.unwrap_or(&host);
-                    relay_tcp(input, &mut replies, connector, host, port, frames, false)
-                        .await
-                        .0
-                        .into_result()
-                }
-            }
         }
         crate::protocol::Destination::Dns => {
             match select(
