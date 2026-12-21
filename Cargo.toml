@@ -16,9 +16,10 @@ all = "warn"
 pedantic = "warn"
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 futures-util = "0.3"
 tokio = { version = "1", default-features = false, features = ["io-util"] }
+wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["BinaryType", "Event", "EventTarget", "MessageEvent"] }
 worker = "0.9"
 

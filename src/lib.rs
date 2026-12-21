@@ -8,7 +8,7 @@ use web_sys::BinaryType;
 use worker::{Context, Env, Request, Response, Result, WebSocketPair, event};
 
 #[event(fetch)]
-async fn fetch(req: Request, _env: Env, ctx: Context) -> Result<Response> {
+async fn fetch(req: Request, _env: Env, _ctx: Context) -> Result<Response> {
     let is_websocket = req
         .headers()
         .get("Upgrade")?
@@ -29,7 +29,7 @@ async fn fetch(req: Request, _env: Env, ctx: Context) -> Result<Response> {
     server.accept()?;
     let response = Response::from_websocket(client)?;
 
-    ctx.wait_until(async move {
+    wasm_bindgen_futures::spawn_local(async move {
         let close_code = match workers::serve(&server, early_data, fallback_host.as_deref()).await {
             Ok(()) => 1000,
             Err(error) => {
