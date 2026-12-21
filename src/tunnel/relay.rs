@@ -5,9 +5,10 @@ use std::pin::pin;
 use futures_util::future::{Either, select};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
-use crate::replay::Replay;
-use crate::response::ResponseFrames;
-use crate::transport::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError};
+use super::replay::Replay;
+use super::response::ResponseFrames;
+use super::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError};
+use crate::protocol::{Destination, dns_datagram, parse_header};
 
 /// Identifies which side ended the TCP relay. Only an upstream failure may
 /// trigger the one fallback connection; a client failure must never replay.
@@ -176,7 +177,7 @@ where
 {
     loop {
         let mut remaining = buffer.as_slice();
-        while let Some((query, rest)) = crate::protocol::dns_datagram(remaining) {
+        while let Some((query, rest)) = dns_datagram(remaining) {
             let answer = resolver.resolve(query).await?;
             let length =
                 u16::try_from(answer.len()).map_err(|_| TunnelError::DnsResponseTooLarge)?;
@@ -250,7 +251,7 @@ where
     D: DnsResolver,
 {
     let header = loop {
-        if let Some(header) = crate::protocol::parse_header(&initial)? {
+        if let Some(header) = parse_header(&initial)? {
             break header;
         }
         let Some(bytes) = input.next().await? else {
@@ -265,7 +266,7 @@ where
         initial.drain(..payload_start);
     }
     match destination {
-        crate::protocol::Destination::Tcp { host, port } => {
+        Destination::Tcp { host, port } => {
             relay_tcp_with_fallback(
                 input,
                 &mut replies,
@@ -277,7 +278,7 @@ where
             )
             .await
         }
-        crate::protocol::Destination::Dns => {
+        Destination::Dns => {
             match select(
                 pin!(input.wait_for_failure()),
                 pin!(relay_dns(&mut replies, input, resolver, initial)),

@@ -1,10 +1,8 @@
 //! Uplink replay buffer for the single fallback connection.
 
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{cell::Cell, collections::VecDeque, rc::Rc, task::Poll};
 
-use futures_util::task::AtomicWaker;
-
-use crate::transport::wait_until_set;
+use futures_util::{future::poll_fn, task::AtomicWaker};
 
 /// Lets the download half wake an idle upload and stop retaining new frames.
 /// Frames already accepted are still delivered; setting the signal never
@@ -27,7 +25,14 @@ impl ReplySignal {
     }
 
     pub(crate) async fn wait(&self) {
-        wait_until_set(&self.set, &self.waker).await;
+        poll_fn(|context| {
+            if self.set.get() {
+                return Poll::Ready(());
+            }
+            self.waker.register(context.waker());
+            Poll::Pending
+        })
+        .await;
     }
 }
 

@@ -1,6 +1,6 @@
 //! VLESS response framing over WebSocket messages.
 
-use crate::transport::{FrameSink, TunnelError};
+use super::{FrameSink, TunnelError};
 
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 16 * 1024;
 

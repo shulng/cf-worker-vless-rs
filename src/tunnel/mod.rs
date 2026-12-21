@@ -1,11 +1,16 @@
-//! Transport abstractions shared by the relay and Workers adapters.
+//! Transport contracts and tunnel orchestration shared by runtime adapters.
 
-use std::{cell::Cell, fmt, task::Poll};
+mod relay;
+mod replay;
+mod response;
 
-use futures_util::{future::poll_fn, task::AtomicWaker};
+use std::fmt;
+
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::protocol::ProtocolError;
+
+pub(crate) use relay::run;
 
 /// Failures that terminate a tunnel with WebSocket close code 1011.
 #[derive(Debug)]
@@ -14,6 +19,12 @@ pub(crate) enum TunnelError {
     Transport(String),
     Io(std::io::Error),
     DnsResponseTooLarge,
+}
+
+impl TunnelError {
+    pub(crate) fn transport(message: impl Into<String>) -> Self {
+        Self::Transport(message.into())
+    }
 }
 
 impl fmt::Display for TunnelError {
@@ -101,16 +112,4 @@ pub(crate) trait Connector {
 pub(crate) trait DnsResolver {
     /// Resolves one raw DNS query and returns the raw DNS response.
     async fn resolve(&self, query: &[u8]) -> Result<Vec<u8>, TunnelError>;
-}
-
-/// Resolves when the signal is set, including when it was set before waiting.
-pub(crate) async fn wait_until_set(set: &Cell<bool>, waker: &AtomicWaker) {
-    poll_fn(|context| {
-        if set.get() {
-            return Poll::Ready(());
-        }
-        waker.register(context.waker());
-        Poll::Pending
-    })
-    .await;
 }

@@ -1,12 +1,8 @@
 //! VLESS proxy worker entry point.
 
 mod protocol;
-mod relay;
-mod replay;
-mod response;
-mod runtime;
-mod transport;
-mod websocket;
+mod tunnel;
+mod workers;
 
 use web_sys::BinaryType;
 use worker::{Context, Env, Request, Response, Result, WebSocketPair, event};
@@ -34,7 +30,7 @@ async fn fetch(req: Request, _env: Env, ctx: Context) -> Result<Response> {
     let response = Response::from_websocket(client)?;
 
     ctx.wait_until(async move {
-        let close_code = match runtime::serve(&server, early_data, fallback_host.as_deref()).await {
+        let close_code = match workers::serve(&server, early_data, fallback_host.as_deref()).await {
             Ok(()) => 1000,
             Err(error) => {
                 worker::console_error!("tunnel: {}", error);
