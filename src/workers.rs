@@ -75,15 +75,11 @@ struct Shared {
 
 impl Shared {
     fn state(&self) -> Ref<'_, State> {
-        self.state
-            .try_borrow()
-            .expect("WebSocket state is never borrowed across callbacks")
+        self.state.borrow()
     }
 
     fn state_mut(&self) -> RefMut<'_, State> {
-        self.state
-            .try_borrow_mut()
-            .expect("WebSocket state is never borrowed across callbacks")
+        self.state.borrow_mut()
     }
 
     fn receive(&self, event: Event) {
