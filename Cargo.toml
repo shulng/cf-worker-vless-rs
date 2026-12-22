@@ -18,10 +18,10 @@ missing_const_for_fn = "warn"
 redundant_pub_crate = "warn"
 
 [dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-tokio = { version = "1", default-features = false, features = ["io-util"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["io-util"] }
 wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["BinaryType", "Event", "EventTarget", "MessageEvent"] }
+web-sys = "0.3"
 worker = "0.9"
 
 [profile.release]
