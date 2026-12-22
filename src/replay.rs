@@ -9,22 +9,22 @@ use futures_util::{future::poll_fn, task::AtomicWaker};
 /// discards unsent data. The writer commits each completed write so a
 /// cancelled write is retried in full.
 #[derive(Default)]
-pub(crate) struct ReplySignal {
+pub struct ReplySignal {
     set: Cell<bool>,
     waker: AtomicWaker,
 }
 
 impl ReplySignal {
-    pub(crate) fn mark_replied(&self) {
+    pub fn mark_replied(&self) {
         self.set.set(true);
         self.waker.wake();
     }
 
-    pub(crate) fn is_replied(&self) -> bool {
+    pub const fn is_replied(&self) -> bool {
         self.set.get()
     }
 
-    pub(crate) async fn wait(&self) {
+    pub async fn wait(&self) {
         poll_fn(|context| {
             if self.set.get() {
                 return Poll::Ready(());
@@ -38,14 +38,14 @@ impl ReplySignal {
 
 /// Uplink frames retained for the one permitted fallback. Frames move in and
 /// out without copying, and the queue has no size or frame-count limit.
-pub(crate) struct Replay {
+pub struct Replay {
     saved: VecDeque<Vec<u8>>,
     written: usize,
     replied: Rc<ReplySignal>,
 }
 
 impl Replay {
-    pub(crate) fn new(saved: Vec<Vec<u8>>) -> Self {
+    pub fn new(saved: Vec<Vec<u8>>) -> Self {
         Self {
             saved: saved.into(),
             written: 0,
@@ -54,18 +54,18 @@ impl Replay {
     }
 
     /// The download half keeps this handle to notify an idle upload.
-    pub(crate) fn signal(&self) -> Rc<ReplySignal> {
+    pub fn signal(&self) -> Rc<ReplySignal> {
         Rc::clone(&self.replied)
     }
 
-    pub(crate) fn is_replied(&self) -> bool {
+    pub fn is_replied(&self) -> bool {
         self.replied.is_replied()
     }
 
     /// Returns the next frame not yet written, including frames accepted before
     /// a reply. Once a reply was observed and every accepted frame is written,
     /// the queue is released.
-    pub(crate) fn front(&mut self) -> Option<&[u8]> {
+    pub fn front(&mut self) -> Option<&[u8]> {
         if self.written < self.saved.len() {
             return self.saved.get(self.written).map(Vec::as_slice);
         }
@@ -79,7 +79,7 @@ impl Replay {
     /// Marks the front frame as written only after its entire payload was sent.
     /// Written frames remain available for fallback until the peer replies;
     /// after a reply, the queue is released once all accepted frames are written.
-    pub(crate) fn commit(&mut self) {
+    pub fn commit(&mut self) {
         if self.written < self.saved.len() {
             self.written += 1;
         }
@@ -92,7 +92,7 @@ impl Replay {
     /// Retains a new frame before its first poll so a cancelled write can be
     /// retried in full. Once a reply is received, returns the frame to the
     /// caller to send directly. Empty frames carry no data and are ignored.
-    pub(crate) fn retain(&mut self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
+    pub fn retain(&mut self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
         if self.is_replied() {
             return Err(frame);
         }
@@ -105,7 +105,7 @@ impl Replay {
 
     /// Returns all frames needed to reproduce the request on a fallback,
     /// including frames already written, or `None` if a reply released them.
-    pub(crate) fn into_frames(self) -> Option<Vec<Vec<u8>>> {
+    pub fn into_frames(self) -> Option<Vec<Vec<u8>>> {
         if self.is_replied() {
             None
         } else {

@@ -7,6 +7,8 @@ mod response;
 mod shared;
 mod workers;
 
+use std::ops::Not;
+
 use web_sys::BinaryType;
 use worker::{Context, Env, Request, Response, Result, WebSocketPair, event};
 
@@ -16,7 +18,7 @@ async fn fetch(req: Request, _env: Env, _ctx: Context) -> Result<Response> {
         .headers()
         .get("Upgrade")?
         .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-    if !is_websocket {
+    if is_websocket.not() {
         return Response::error("Not found", 404);
     }
 
@@ -25,7 +27,7 @@ async fn fetch(req: Request, _env: Env, _ctx: Context) -> Result<Response> {
         .query_pairs()
         .find(|(name, _)| name == "ip")
         .map(|(_, value)| value.into_owned())
-        .filter(|value| !value.is_empty());
+        .filter(|value| value.is_empty().not());
     let early_data = req.headers().get("Sec-WebSocket-Protocol")?;
     let WebSocketPair { client, server } = WebSocketPair::new()?;
     server.as_ref().set_binary_type(BinaryType::Arraybuffer);

@@ -179,8 +179,7 @@ fn run_with(fail: bool) -> (Result<(), TunnelError>, usize) {
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
-        Some("fallback.example"),
+        RelayRequest::new(request(), Some("fallback.example")),
     ));
     (result, connects.get())
 }
@@ -215,8 +214,7 @@ fn client_closed_while_connecting_ends_without_fallback() {
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
-        Some("fallback.example"),
+        RelayRequest::new(request(), Some("fallback.example")),
     ));
     assert!(result.is_ok());
     assert_eq!(connects.get(), 1);
@@ -238,8 +236,7 @@ fn clean_client_close_ends_relay_without_waiting_for_upstream_eof() {
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
-        Some("fallback.example"),
+        RelayRequest::new(request(), Some("fallback.example")),
     ));
     assert!(result.is_ok());
     assert_eq!(connects.get(), 1);

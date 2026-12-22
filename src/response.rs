@@ -9,13 +9,13 @@ const MAX_RESPONSE_MESSAGE_BYTES: usize = 16 * 1024;
 /// The two-byte response header is emitted once; an optional two-byte prefix
 /// (the DNS datagram length) belongs only to the current payload.
 #[derive(Debug)]
-pub(crate) struct ResponseFrames<S> {
+pub struct ResponseFrames<S> {
     header: Option<[u8; 2]>,
     sink: S,
 }
 
 impl<S: FrameSink> ResponseFrames<S> {
-    pub(crate) fn new(version: u8, sink: S) -> Self {
+    pub const fn new(version: u8, sink: S) -> Self {
         Self {
             header: Some([version, 0]),
             sink,
@@ -25,11 +25,7 @@ impl<S: FrameSink> ResponseFrames<S> {
     /// Sends one payload, with every frame at most 16 KiB. Header and
     /// prefix share a stack buffer with the first payload chunk, avoiding
     /// a heap allocation on the response hot path.
-    pub(crate) fn send(
-        &mut self,
-        prefix: Option<[u8; 2]>,
-        payload: &[u8],
-    ) -> Result<(), TunnelError> {
+    pub fn send(&mut self, prefix: Option<[u8; 2]>, payload: &[u8]) -> Result<(), TunnelError> {
         let mut emit = |frame| self.sink.send(frame);
         if self.header.is_none() && prefix.is_none() {
             for chunk in payload.chunks(MAX_RESPONSE_MESSAGE_BYTES) {

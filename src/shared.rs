@@ -8,7 +8,7 @@ use crate::protocol::ProtocolError;
 
 /// Failures that terminate a tunnel with WebSocket close code 1011.
 #[derive(Debug)]
-pub(crate) enum TunnelError {
+pub enum TunnelError {
     Protocol(ProtocolError),
     Transport(String),
     Io(std::io::Error),
@@ -16,7 +16,7 @@ pub(crate) enum TunnelError {
 }
 
 impl TunnelError {
-    pub(crate) fn transport(message: impl Into<String>) -> Self {
+    pub fn transport(message: impl Into<String>) -> Self {
         Self::Transport(message.into())
     }
 }
@@ -58,7 +58,7 @@ impl From<std::io::Error> for TunnelError {
 
 /// An ordered, unbounded stream of client frames. A clean close ends the stream
 /// after its queued frames; a transport error discards queued frames.
-pub(crate) trait FrameInput {
+pub trait FrameInput {
     /// Returns the next queued frame, or `None` after a clean close.
     async fn next(&self) -> Result<Option<Vec<u8>>, TunnelError>;
     /// Reports whether the client ended the stream cleanly.
@@ -72,7 +72,7 @@ pub(crate) trait FrameInput {
     async fn wait_for_close(&self);
 }
 
-pub(crate) trait FrameSink {
+pub trait FrameSink {
     /// Emits one WebSocket frame to the client.
     fn send(&mut self, frame: &[u8]) -> Result<(), TunnelError>;
 }
@@ -80,13 +80,13 @@ pub(crate) trait FrameSink {
 /// Distinguishes a failed client, a clean client close, and a failed
 /// destination so that only the latter can trigger the single fallback.
 #[derive(Debug)]
-pub(crate) enum ConnectError {
+pub enum ConnectError {
     Client(TunnelError),
     ClientClosed,
     Upstream(TunnelError),
 }
 
-pub(crate) trait Connector {
+pub trait Connector {
     type Stream: AsyncRead + AsyncWrite + Unpin;
 
     /// Resolves once the connection is open. Cancels and closes the socket if
@@ -103,7 +103,7 @@ pub(crate) trait Connector {
     async fn close(&self, stream: Self::Stream);
 }
 
-pub(crate) trait DnsResolver {
+pub trait DnsResolver {
     /// Resolves one raw DNS query and returns the raw DNS response.
     async fn resolve(&self, query: &[u8]) -> Result<Vec<u8>, TunnelError>;
 }

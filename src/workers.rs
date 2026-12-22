@@ -4,6 +4,7 @@ use std::{
     cell::{Ref, RefCell, RefMut},
     collections::VecDeque,
     net::Ipv6Addr,
+    ops::Not,
     pin::pin,
     rc::Rc,
     task::Poll,
@@ -107,14 +108,14 @@ impl Shared {
 
 type EventListener = (&'static str, Closure<dyn FnMut(Event)>);
 
-pub(crate) struct WebSocketInput<'sock> {
+pub struct WebSocketInput<'sock> {
     target: &'sock EventTarget,
     shared: Rc<Shared>,
     listeners: Vec<EventListener>,
 }
 
 impl<'sock> WebSocketInput<'sock> {
-    pub(crate) fn listen(socket: &'sock WebSocket) -> worker::Result<Self> {
+    pub fn listen(socket: &'sock WebSocket) -> worker::Result<Self> {
         let mut input = Self {
             target: socket.as_ref().as_ref(),
             shared: Rc::new(Shared::default()),
@@ -226,7 +227,7 @@ impl FrameSink for WorkerSink<'_> {
     fn send(&mut self, frame: &[u8]) -> Result<(), TunnelError> {
         // A client-initiated close cannot receive more frames. The upstream
         // socket still has to be drained and closed gracefully in that case.
-        if !self.input.is_closed() {
+        if self.input.is_closed().not() {
             self.socket
                 .send_with_bytes(frame)
                 .map_err(|error| transport_error(&error))?;
@@ -312,7 +313,7 @@ impl DnsResolver for WorkerRuntime {
 
 /// Owns the Workers adapters for one accepted WebSocket. The returned future
 /// only reports protocol or transport errors; closing the socket is the caller's job.
-pub(crate) async fn serve(
+pub async fn serve(
     socket: &WebSocket,
     early_data: Option<String>,
     fallback_host: Option<&str>,
@@ -324,7 +325,14 @@ pub(crate) async fn serve(
     };
     let runtime = WorkerRuntime;
     let initial = decode_early_data(early_data.as_deref().unwrap_or_default())?;
-    relay::run(&input, sink, &runtime, &runtime, initial, fallback_host).await
+    relay::run(
+        &input,
+        sink,
+        &runtime,
+        &runtime,
+        relay::RelayRequest::new(initial, fallback_host),
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+use std::ops::Not;
+
 use super::*;
 
 #[derive(Default)]
@@ -41,7 +43,7 @@ fn emits_the_response_header_once_and_preserves_payload() {
     assert!(
         emitted
             .iter()
-            .all(|frame| !frame.is_empty() && frame.len() <= MAX_RESPONSE_MESSAGE_BYTES)
+            .all(|frame| frame.is_empty().not() && frame.len() <= MAX_RESPONSE_MESSAGE_BYTES)
     );
     assert_eq!(emitted.concat(), payload);
 }

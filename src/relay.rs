@@ -1,6 +1,6 @@
 //! TCP and DNS relay state machines.
 
-use std::pin::pin;
+use std::{ops::Not, pin::pin};
 
 use futures_util::future::{Either, select};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
@@ -13,7 +13,7 @@ use crate::shared::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink,
 /// Identifies which side ended the TCP relay. Only an upstream failure may
 /// trigger the one fallback connection; a client failure must never replay.
 #[derive(Debug)]
-pub(crate) enum TcpEnd {
+enum TcpEnd {
     Client(TunnelError),
     ClientClosed,
     /// `None` is a clean upstream EOF; only an upstream end may trigger fallback.
@@ -21,7 +21,7 @@ pub(crate) enum TcpEnd {
 }
 
 impl TcpEnd {
-    pub(crate) fn into_result(self) -> Result<(), TunnelError> {
+    fn into_result(self) -> Result<(), TunnelError> {
         match self {
             Self::Client(error) | Self::Upstream(Some(error)) => Err(error),
             Self::ClientClosed | Self::Upstream(None) => Ok(()),
@@ -29,23 +29,58 @@ impl TcpEnd {
     }
 }
 
+#[derive(Clone, Copy)]
+struct TcpTarget<'host> {
+    host: &'host str,
+    port: u16,
+}
+
+#[derive(Clone, Copy)]
+struct TcpRoute<'host> {
+    target: TcpTarget<'host>,
+    fallback_host: Option<&'host str>,
+}
+
+struct TcpAttempt {
+    initial: Vec<Vec<u8>>,
+    allow_fallback: bool,
+}
+
+/// One parsed request and the controls needed to dispatch it.
+pub struct RelayRequest<'host> {
+    initial: Vec<u8>,
+    fallback_host: Option<&'host str>,
+}
+
+impl<'host> RelayRequest<'host> {
+    pub const fn new(initial: Vec<u8>, fallback_host: Option<&'host str>) -> Self {
+        Self {
+            initial,
+            fallback_host,
+        }
+    }
+}
+
 /// Relays one TCP attempt. Returns the frames not yet written to the upstream.
-/// With `allow_fallback`, the first attempt keeps those frames until the peer
-/// replies; without it, frames are forwarded directly and nothing is retained.
-pub(crate) async fn relay_tcp<I, S, C>(
+/// When `allow_fallback` is set, the first attempt keeps those frames until the
+/// peer replies; otherwise, frames are forwarded directly and nothing is retained.
+async fn relay_tcp<I, S, C>(
     input: &I,
     replies: &mut ResponseFrames<S>,
     connector: &C,
-    host: &str,
-    port: u16,
-    initial: Vec<Vec<u8>>,
-    allow_fallback: bool,
+    target: TcpTarget<'_>,
+    attempt: TcpAttempt,
 ) -> (TcpEnd, Option<Vec<Vec<u8>>>)
 where
     I: FrameInput + ?Sized,
     S: FrameSink,
     C: Connector,
 {
+    let TcpTarget { host, port } = target;
+    let TcpAttempt {
+        initial,
+        allow_fallback,
+    } = attempt;
     let socket = match connector.connect(host, port, input).await {
         Ok(socket) => socket,
         Err(ConnectError::Client(error)) => return (TcpEnd::Client(error), None),
@@ -126,7 +161,7 @@ where
             frame
         } else {
             let next = match replay.as_deref() {
-                Some(replay) if !replay.is_replied() => {
+                Some(replay) if replay.is_replied().not() => {
                     let signal = replay.signal();
                     let notified = pin!(signal.wait());
                     match select(pin!(input.next()), notified).await {
@@ -164,7 +199,7 @@ where
 
 /// Forwards each length-prefixed DNS query as a `DoH` POST. A clean close drains
 /// complete queries already buffered, then ends; an incomplete datagram is not sent.
-pub(crate) async fn relay_dns<I, S, D>(
+async fn relay_dns<I, S, D>(
     replies: &mut ResponseFrames<S>,
     input: &I,
     resolver: &D,
@@ -197,17 +232,29 @@ async fn relay_tcp_with_fallback<I, S, C>(
     input: &I,
     replies: &mut ResponseFrames<S>,
     connector: &C,
-    host: &str,
-    port: u16,
+    route: TcpRoute<'_>,
     initial: Vec<Vec<u8>>,
-    fallback_host: Option<&str>,
 ) -> Result<(), TunnelError>
 where
     I: FrameInput + ?Sized,
     S: FrameSink,
     C: Connector,
 {
-    let (end, frames) = relay_tcp(input, replies, connector, host, port, initial, true).await;
+    let TcpRoute {
+        target,
+        fallback_host,
+    } = route;
+    let (end, frames) = relay_tcp(
+        input,
+        replies,
+        connector,
+        target,
+        TcpAttempt {
+            initial,
+            allow_fallback: true,
+        },
+    )
+    .await;
     let TcpEnd::Upstream(error) = end else {
         return end.into_result();
     };
@@ -224,10 +271,14 @@ where
         input,
         replies,
         connector,
-        fallback_host.unwrap_or(host),
-        port,
-        frames,
-        false,
+        TcpTarget {
+            host: fallback_host.unwrap_or(target.host),
+            port: target.port,
+        },
+        TcpAttempt {
+            initial: frames,
+            allow_fallback: false,
+        },
     )
     .await
     .0
@@ -236,13 +287,12 @@ where
 
 /// Resolves the first complete header before dispatching the destination.
 /// Early data and subsequent WebSocket frames share the same byte stream.
-pub(crate) async fn run<I, S, C, D>(
+pub async fn run<I, S, C, D>(
     input: &I,
     sink: S,
     connector: &C,
     resolver: &D,
-    mut initial: Vec<u8>,
-    fallback_host: Option<&str>,
+    request: RelayRequest<'_>,
 ) -> Result<(), TunnelError>
 where
     I: FrameInput + ?Sized,
@@ -250,6 +300,10 @@ where
     C: Connector,
     D: DnsResolver,
 {
+    let RelayRequest {
+        mut initial,
+        fallback_host,
+    } = request;
     let header = loop {
         if let Some(header) = parse_header(&initial)? {
             break header;
@@ -267,16 +321,11 @@ where
     }
     match destination {
         Destination::Tcp { host, port } => {
-            relay_tcp_with_fallback(
-                input,
-                &mut replies,
-                connector,
-                &host,
-                port,
-                vec![initial],
+            let route = TcpRoute {
+                target: TcpTarget { host: &host, port },
                 fallback_host,
-            )
-            .await
+            };
+            relay_tcp_with_fallback(input, &mut replies, connector, route, vec![initial]).await
         }
         Destination::Dns => {
             match select(

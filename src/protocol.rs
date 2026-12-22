@@ -3,6 +3,7 @@
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    ops::Not,
 };
 
 use base64::{
@@ -11,7 +12,7 @@ use base64::{
 };
 
 /// Destination requested by a VLESS request header.
-pub(crate) enum Destination {
+pub enum Destination {
     /// TCP connection to the given host and port.
     Tcp { host: String, port: u16 },
     /// UDP port 53 DNS query forwarded as `DoH`.
@@ -19,7 +20,7 @@ pub(crate) enum Destination {
 }
 
 /// Parsed VLESS request header with a borrowed payload slice.
-pub(crate) struct Header<'src> {
+pub struct Header<'src> {
     pub version: u8,
     pub destination: Destination,
     pub payload: &'src [u8],
@@ -42,7 +43,7 @@ impl Host<'_> {
 
 /// Errors caused by a request or its early-data encoding.
 #[derive(Debug)]
-pub(crate) enum ProtocolError {
+pub enum ProtocolError {
     /// Command byte is neither TCP (1) nor UDP (2).
     UnsupportedCommand,
     /// UDP is only accepted for DNS on port 53.
@@ -83,7 +84,7 @@ impl std::error::Error for ProtocolError {
     }
 }
 
-pub(crate) fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, ProtocolError> {
+pub fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, ProtocolError> {
     // Version, 16-byte UUID and option length precede the command.
     let Some(&option_len) = bytes.get(17) else {
         return Ok(None);
@@ -160,7 +161,7 @@ fn parse_address(
     Ok(Some(parsed))
 }
 
-pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
+pub fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
     const EARLY_DATA: GeneralPurpose = GeneralPurpose::new(
         &alphabet::STANDARD,
         GeneralPurposeConfig::new()
@@ -176,7 +177,7 @@ pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
             _ => normalized.push(byte),
         }
     }
-    if normalized.contains(&b'=') && !normalized.len().is_multiple_of(4) {
+    if normalized.contains(&b'=') && normalized.len().is_multiple_of(4).not() {
         return Err(ProtocolError::InvalidEarlyData(DecodeError::InvalidPadding));
     }
     EARLY_DATA
@@ -184,7 +185,7 @@ pub(crate) fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
         .map_err(ProtocolError::InvalidEarlyData)
 }
 
-pub(crate) fn dns_datagram(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+pub fn dns_datagram(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     let (length, payload) = bytes.split_first_chunk::<2>()?;
     payload.split_at_checked(usize::from(u16::from_be_bytes(*length)))
 }
