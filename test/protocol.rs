@@ -66,36 +66,6 @@ fn decodes_domain_names_like_text_decoder() {
 }
 
 #[test]
-fn accepts_padded_and_unpadded_early_data() {
-    for value in ["-_8", "-_8=", "+/8="] {
-        assert_eq!(decode_early_data(value).unwrap(), [0xfb, 0xff]);
-    }
-    assert!(decode_early_data("hello, world").is_err());
-    assert!(matches!(
-        decode_early_data("YQ="),
-        Err(ProtocolError::InvalidEarlyData(DecodeError::InvalidPadding))
-    ));
-}
-
-#[test]
-fn matches_atob_padding_and_whitespace_rules() {
-    for value in [
-        "YQ", "YQ==", "YR", "YWI=", "YWI", "YWJj", "-_8", "+/8=", "iYU", "iYU=", "YQ==\n", "Y Q ==",
-    ] {
-        assert!(
-            decode_early_data(value).is_ok(),
-            "expected valid: {value:?}"
-        );
-    }
-    for value in ["YQ=", "YWJj=", "YQ==AAAA", "/w=", "a", "="] {
-        assert!(
-            decode_early_data(value).is_err(),
-            "expected invalid: {value:?}"
-        );
-    }
-}
-
-#[test]
 fn preserves_partial_dns_datagrams() {
     let data = [0, 3, 1, 2, 3, 0, 1, 4];
     for length in 0..5 {

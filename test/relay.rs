@@ -5,7 +5,11 @@ use std::{
     io,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll, Waker},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -34,7 +38,7 @@ impl MockInput {
 
     fn close_after_connect(connects: Rc<Cell<usize>>, after_connect: usize) -> Rc<Self> {
         Rc::new(Self {
-            frames: RefCell::new(VecDeque::new()),
+            frames: RefCell::new(vec![request()].into()),
             closed: Cell::new(false),
             close_after: Some(CloseTrigger {
                 connects,
@@ -265,7 +269,7 @@ fn poll_once<F: Future>(future: F) -> F::Output {
 }
 
 fn run_with(fail: bool) -> (Result<(), TunnelError>, usize) {
-    let input = MockInput::new(Vec::new(), false);
+    let input = MockInput::new(vec![request()], false);
     let read = if fail { ReadMode::Error } else { ReadMode::Eof };
     let connector = MockConnector::new(&input, [read]).close_input_on_read();
     let result = poll_once(run(
@@ -273,7 +277,6 @@ fn run_with(fail: bool) -> (Result<(), TunnelError>, usize) {
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
         Some("fallback.example"),
     ));
     (result, connector.connects())
@@ -285,11 +288,28 @@ fn fallback_fixture(
 ) -> (Rc<MockInput>, MockConnector) {
     let connects = Rc::new(Cell::new(0));
     let input = close_at_attempt.map_or_else(
-        || MockInput::new(Vec::new(), false),
+        || MockInput::new(vec![request()], false),
         |attempt| MockInput::close_after_connect(Rc::clone(&connects), attempt),
     );
     let connector = MockConnector::with_connects(&input, Rc::clone(&connects), reads);
     (input, connector)
+}
+
+#[test]
+fn reassembles_a_request_split_across_frames() {
+    let chunks: Vec<Vec<u8>> = request().chunks(3).map(<[u8]>::to_vec).collect();
+    let input = MockInput::new(chunks, true);
+    let connector = MockConnector::new(&input, [ReadMode::Pending]);
+    let result = poll_once(run(
+        input.as_ref(),
+        RecordingSink,
+        &connector,
+        &UnusedDns,
+        Some("fallback.example"),
+    ));
+    assert!(result.is_ok());
+    assert_eq!(connector.connects(), 1);
+    assert_eq!(connector.writes.written_by(0), b"payload".to_vec());
 }
 
 #[test]
@@ -308,14 +328,13 @@ fn clean_client_close_does_not_replay_upstream_error() {
 
 #[test]
 fn client_closed_while_connecting_ends_without_fallback() {
-    let input = MockInput::new(Vec::new(), true);
+    let input = MockInput::new(vec![request()], true);
     let connector = MockConnector::new(&input, [ReadMode::Eof]).reject_connection();
     let result = poll_once(run(
         input.as_ref(),
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
         Some("fallback.example"),
     ));
     assert!(result.is_ok());
@@ -324,14 +343,13 @@ fn client_closed_while_connecting_ends_without_fallback() {
 
 #[test]
 fn clean_client_close_ends_relay_without_waiting_for_upstream_eof() {
-    let input = MockInput::new(Vec::new(), true);
+    let input = MockInput::new(vec![request()], true);
     let connector = MockConnector::new(&input, [ReadMode::Pending]);
     let result = poll_once(run(
         input.as_ref(),
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
         Some("fallback.example"),
     ));
     assert!(result.is_ok());
@@ -346,7 +364,6 @@ fn fallback_uses_fallback_host_and_replays_initial_payload() {
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
         Some("fallback.example"),
     ));
 
@@ -369,7 +386,6 @@ fn fallback_is_attempted_at_most_once() {
         RecordingSink,
         &connector,
         &UnusedDns,
-        request(),
         Some("fallback.example"),
     ));
 
@@ -382,6 +398,29 @@ fn fallback_is_attempted_at_most_once() {
             ("fallback.example".to_owned(), 443),
         ]
     );
+}
+
+struct CountingWake(Arc<AtomicUsize>);
+
+impl Wake for CountingWake {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn only_the_first_reply_wakes_the_upload() {
+    let signal = ReplySignal::default();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(CountingWake(Arc::clone(&wake_count))));
+    let mut context = Context::from_waker(&waker);
+    let mut waiting = pin!(signal.wait());
+    assert!(waiting.as_mut().poll(&mut context).is_pending());
+    signal.mark_replied();
+    assert!(waiting.as_mut().poll(&mut context).is_ready());
+    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
+    signal.mark_replied();
+    assert_eq!(wake_count.load(Ordering::Relaxed), 1);
 }
 
 #[test]

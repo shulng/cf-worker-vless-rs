@@ -163,8 +163,11 @@ struct ReplySignal {
 
 impl ReplySignal {
     fn mark_replied(&self) {
-        self.replied.set(true);
-        self.waker.wake();
+        // The first reply wakes the idle upload. Subsequent download chunks
+        // must not keep waking a waker that is no longer waiting on us.
+        if !self.replied.replace(true) {
+            self.waker.wake();
+        }
     }
 
     const fn is_replied(&self) -> bool {
@@ -511,13 +514,12 @@ where
 }
 
 /// Resolves the first complete header before dispatching the destination.
-/// Early data and subsequent WebSocket frames share the same byte stream.
+/// WebSocket frames share the same byte stream until the header is complete.
 pub async fn run<I, S, C, D>(
     input: &I,
     sink: S,
     connector: &C,
     resolver: &D,
-    mut initial: Vec<u8>,
     fallback_host: Option<&str>,
 ) -> Result<(), TunnelError>
 where
@@ -526,6 +528,7 @@ where
     C: Connector,
     D: DnsResolver,
 {
+    let mut initial = Vec::new();
     let header = loop {
         if let Some(header) = parse_header(&initial)? {
             break header;

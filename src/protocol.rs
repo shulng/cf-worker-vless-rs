@@ -1,13 +1,8 @@
-//! VLESS request header parsing and early-data decoding.
+//! VLESS request header parsing.
 
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-};
-
-use base64::{
-    DecodeError, Engine, alphabet,
-    engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
 
 /// Destination requested by a VLESS request header.
@@ -40,7 +35,7 @@ impl Host<'_> {
     }
 }
 
-/// Errors caused by a request or its early-data encoding.
+/// Errors caused by a VLESS request header.
 #[derive(Debug)]
 pub enum ProtocolError {
     /// Command byte is neither TCP (1) nor UDP (2).
@@ -53,8 +48,6 @@ pub enum ProtocolError {
     EmptyHostname,
     /// Domain name is not valid UTF-8.
     InvalidHostname,
-    /// Base64 early data is malformed.
-    InvalidEarlyData(DecodeError),
 }
 
 impl fmt::Display for ProtocolError {
@@ -67,21 +60,11 @@ impl fmt::Display for ProtocolError {
             Self::InvalidAddressType => formatter.write_str("invalid address type"),
             Self::EmptyHostname => formatter.write_str("empty hostname"),
             Self::InvalidHostname => formatter.write_str("invalid hostname"),
-            Self::InvalidEarlyData(error) => {
-                write!(formatter, "invalid early data: {error}")
-            }
         }
     }
 }
 
-impl std::error::Error for ProtocolError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidEarlyData(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for ProtocolError {}
 
 pub fn parse_header(bytes: &[u8]) -> Result<Option<Header<'_>>, ProtocolError> {
     // Version, 16-byte UUID and option length precede the command.
@@ -158,30 +141,6 @@ fn parse_address(
         _ => return Err(ProtocolError::InvalidAddressType),
     };
     Ok(Some(parsed))
-}
-
-pub fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
-    const EARLY_DATA: GeneralPurpose = GeneralPurpose::new(
-        &alphabet::STANDARD,
-        GeneralPurposeConfig::new()
-            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
-            .with_decode_allow_trailing_bits(true),
-    );
-    let mut normalized = Vec::with_capacity(value.len());
-    for byte in value.bytes() {
-        match byte {
-            b'-' => normalized.push(b'+'),
-            b'_' => normalized.push(b'/'),
-            b'\t' | b'\n' | b'\x0c' | b'\r' | b' ' => {}
-            _ => normalized.push(byte),
-        }
-    }
-    if normalized.contains(&b'=') && !normalized.len().is_multiple_of(4) {
-        return Err(ProtocolError::InvalidEarlyData(DecodeError::InvalidPadding));
-    }
-    EARLY_DATA
-        .decode(normalized)
-        .map_err(ProtocolError::InvalidEarlyData)
 }
 
 pub fn dns_datagram(bytes: &[u8]) -> Option<(&[u8], &[u8])> {

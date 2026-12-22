@@ -13,9 +13,8 @@ use worker::{
     wasm_bindgen::{JsCast, closure::Closure},
 };
 
-use crate::{
-    protocol::decode_early_data,
-    relay::{self, ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError},
+use crate::relay::{
+    self, ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError,
 };
 
 const DOH_URL: &str = "https://1.1.1.1/dns-query";
@@ -290,19 +289,14 @@ impl DnsResolver for WorkerRuntime {
 
 /// Owns the Workers adapters for one accepted WebSocket. The returned future
 /// only reports protocol or transport errors; closing the socket is the caller's job.
-pub async fn serve(
-    socket: &WebSocket,
-    early_data: Option<String>,
-    fallback_host: Option<&str>,
-) -> Result<(), TunnelError> {
+pub async fn serve(socket: &WebSocket, fallback_host: Option<&str>) -> Result<(), TunnelError> {
     let input = WebSocketInput::listen(socket).map_err(|error| transport_error(&error))?;
     let sink = WorkerSink {
         socket,
         input: &input,
     };
     let runtime = WorkerRuntime;
-    let initial = decode_early_data(early_data.as_deref().unwrap_or_default())?;
-    relay::run(&input, sink, &runtime, &runtime, initial, fallback_host).await
+    relay::run(&input, sink, &runtime, &runtime, fallback_host).await
 }
 
 #[cfg(test)]
