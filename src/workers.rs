@@ -1,14 +1,6 @@
 //! Cloudflare Workers adapters and the WebSocket event bridge.
 
-use std::{
-    cell::{Ref, RefCell, RefMut},
-    collections::VecDeque,
-    net::Ipv6Addr,
-    ops::Not,
-    pin::pin,
-    rc::Rc,
-    task::Poll,
-};
+use std::{cell::RefCell, collections::VecDeque, net::Ipv6Addr, pin::pin, rc::Rc, task::Poll};
 
 use futures_util::{
     future::{Either, poll_fn, select},
@@ -23,8 +15,7 @@ use worker::{
 
 use crate::{
     protocol::decode_early_data,
-    relay,
-    shared::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError},
+    relay::{self, ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError},
 };
 
 const DOH_URL: &str = "https://1.1.1.1/dns-query";
@@ -74,16 +65,8 @@ struct Shared {
 }
 
 impl Shared {
-    fn state(&self) -> Ref<'_, State> {
-        self.state.borrow()
-    }
-
-    fn state_mut(&self) -> RefMut<'_, State> {
-        self.state.borrow_mut()
-    }
-
     fn receive(&self, event: Event) {
-        let mut state = self.state_mut();
+        let mut state = self.state.borrow_mut();
         if state.end.is_some() {
             return;
         }
@@ -97,7 +80,7 @@ impl Shared {
     }
 
     fn finish(&self, end: InputEnd) {
-        self.state_mut().finish(end);
+        self.state.borrow_mut().finish(end);
         self.ready.wake();
     }
 }
@@ -142,7 +125,7 @@ impl<'sock> WebSocketInput<'sock> {
     }
 
     fn terminal_state(&self) -> Option<InputEnd> {
-        self.shared.state().end
+        self.shared.state.borrow().end
     }
 
     async fn wait_for_matching_end(&self, matches: impl Fn(InputEnd) -> bool) -> InputEnd {
@@ -162,16 +145,12 @@ impl<'sock> WebSocketInput<'sock> {
 impl FrameInput for WebSocketInput<'_> {
     async fn next(&self) -> Result<Option<Vec<u8>>, TunnelError> {
         poll_fn(|context| {
-            let mut state = self.shared.state_mut();
+            let mut state = self.shared.state.borrow_mut();
             if let Some(frame) = state.queue.pop_front() {
                 return Poll::Ready(Ok(Some(frame)));
             }
             if let Some(end) = state.end {
-                let result = match end {
-                    InputEnd::Closed => Ok(None),
-                    InputEnd::Failed(message) => Err(TunnelError::transport(message)),
-                };
-                return Poll::Ready(result);
+                return Poll::Ready(end.result().map(|()| None));
             }
             self.shared.ready.register(context.waker());
             Poll::Pending
@@ -191,11 +170,13 @@ impl FrameInput for WebSocketInput<'_> {
     }
 
     async fn wait_for_failure(&self) -> TunnelError {
-        self.wait_for_matching_end(|end| matches!(end, InputEnd::Failed(_)))
+        match self
+            .wait_for_matching_end(|end| matches!(end, InputEnd::Failed(_)))
             .await
-            .result()
-            .err()
-            .unwrap_or_else(|| TunnelError::transport("WebSocket input stopped unexpectedly"))
+        {
+            InputEnd::Failed(message) => TunnelError::transport(message),
+            InputEnd::Closed => TunnelError::transport("WebSocket input stopped unexpectedly"),
+        }
     }
 
     async fn wait_for_close(&self) {
@@ -223,7 +204,7 @@ impl FrameSink for WorkerSink<'_> {
     fn send(&mut self, frame: &[u8]) -> Result<(), TunnelError> {
         // A client-initiated close cannot receive more frames. The upstream
         // socket still has to be drained and closed gracefully in that case.
-        if self.input.is_closed().not() {
+        if !self.input.is_closed() {
             self.socket
                 .send_with_bytes(frame)
                 .map_err(|error| transport_error(&error))?;
@@ -321,14 +302,7 @@ pub async fn serve(
     };
     let runtime = WorkerRuntime;
     let initial = decode_early_data(early_data.as_deref().unwrap_or_default())?;
-    relay::run(
-        &input,
-        sink,
-        &runtime,
-        &runtime,
-        relay::RelayRequest::new(initial, fallback_host),
-    )
-    .await
+    relay::run(&input, sink, &runtime, &runtime, initial, fallback_host).await
 }
 
 #[cfg(test)]

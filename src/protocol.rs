@@ -3,7 +3,6 @@
 use std::{
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    ops::Not,
 };
 
 use base64::{
@@ -177,7 +176,7 @@ pub fn decode_early_data(value: &str) -> Result<Vec<u8>, ProtocolError> {
             _ => normalized.push(byte),
         }
     }
-    if normalized.contains(&b'=') && normalized.len().is_multiple_of(4).not() {
+    if normalized.contains(&b'=') && !normalized.len().is_multiple_of(4) {
         return Err(ProtocolError::InvalidEarlyData(DecodeError::InvalidPadding));
     }
     EARLY_DATA

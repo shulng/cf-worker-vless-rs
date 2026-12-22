@@ -1,14 +1,266 @@
-//! TCP and DNS relay state machines.
+//! Tunnel contracts and the TCP/DNS relay state machines.
 
-use std::{ops::Not, pin::pin};
+use std::{cell::Cell, collections::VecDeque, fmt, pin::pin, rc::Rc, task::Poll};
 
-use futures_util::future::{Either, select};
-use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
+use futures_util::{
+    future::{Either, poll_fn, select},
+    task::AtomicWaker,
+};
+use tokio::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::protocol::{Destination, dns_datagram, parse_header};
-use crate::replay::Replay;
-use crate::response::ResponseFrames;
-use crate::shared::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError};
+use crate::protocol::{Destination, ProtocolError, dns_datagram, parse_header};
+
+/// Failures that terminate a tunnel with WebSocket close code 1011.
+#[derive(Debug)]
+pub enum TunnelError {
+    Protocol(ProtocolError),
+    Transport(String),
+    Io(std::io::Error),
+    DnsResponseTooLarge,
+}
+
+impl TunnelError {
+    pub fn transport(message: impl Into<String>) -> Self {
+        Self::Transport(message.into())
+    }
+}
+
+impl fmt::Display for TunnelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol(error) => error.fmt(formatter),
+            Self::Transport(message) => formatter.write_str(message),
+            Self::Io(error) => error.fmt(formatter),
+            Self::DnsResponseTooLarge => {
+                formatter.write_str("DoH response exceeds the datagram size")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TunnelError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Protocol(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::Transport(_) | Self::DnsResponseTooLarge => None,
+        }
+    }
+}
+
+impl From<ProtocolError> for TunnelError {
+    fn from(error: ProtocolError) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+impl From<std::io::Error> for TunnelError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// An ordered, unbounded stream of client frames. A clean close ends the stream
+/// after its queued frames; a transport error discards queued frames.
+pub trait FrameInput {
+    /// Returns the next queued frame, or `None` after a clean close.
+    async fn next(&self) -> Result<Option<Vec<u8>>, TunnelError>;
+    /// Reports whether the client ended the stream cleanly.
+    fn is_closed(&self) -> bool;
+    /// Returns the recorded transport error, if any.
+    fn failure(&self) -> Option<TunnelError>;
+    /// Resolves only if the input fails; a clean close never resolves it.
+    async fn wait_for_failure(&self) -> TunnelError;
+    /// Resolves only if the client closes cleanly; a transport error never
+    /// resolves it.
+    async fn wait_for_close(&self);
+}
+
+pub trait FrameSink {
+    /// Emits one WebSocket frame to the client.
+    fn send(&mut self, frame: &[u8]) -> Result<(), TunnelError>;
+}
+
+/// Distinguishes a failed client, a clean client close, and a failed
+/// destination so that only the latter can trigger the single fallback.
+#[derive(Debug)]
+pub enum ConnectError {
+    Client(TunnelError),
+    ClientClosed,
+    Upstream(TunnelError),
+}
+
+pub trait Connector {
+    type Stream: AsyncRead + AsyncWrite + Unpin;
+
+    /// Resolves once the connection is open. Cancels and closes the socket if
+    /// the client fails or closes cleanly while it is connecting.
+    async fn connect<I: FrameInput + ?Sized>(
+        &self,
+        host: &str,
+        port: u16,
+        input: &I,
+    ) -> Result<Self::Stream, ConnectError>;
+
+    /// Releases both halves of a finished stream. Some runtimes need an
+    /// explicit full close rather than a writable-half shutdown alone.
+    async fn close(&self, stream: Self::Stream);
+}
+
+pub trait DnsResolver {
+    /// Resolves one raw DNS query and returns the raw DNS response.
+    async fn resolve(&self, query: &[u8]) -> Result<Vec<u8>, TunnelError>;
+}
+
+/// Response framing and ownership of its output sink. Each payload is emitted
+/// as one WebSocket message without splitting it. The two-byte response header
+/// is emitted once; an optional two-byte prefix (the DNS datagram length)
+/// belongs only to the current payload.
+struct ResponseFrames<S> {
+    header: Option<[u8; 2]>,
+    sink: S,
+}
+
+impl<S: FrameSink> ResponseFrames<S> {
+    const fn new(version: u8, sink: S) -> Self {
+        Self {
+            header: Some([version, 0]),
+            sink,
+        }
+    }
+
+    /// Sends one payload unchanged. The response header and optional DNS
+    /// length prefix share its WebSocket message.
+    fn send(&mut self, prefix: Option<[u8; 2]>, payload: &[u8]) -> Result<(), TunnelError> {
+        let header = self.header.take();
+        if header.is_none() && prefix.is_none() {
+            return if payload.is_empty() {
+                Ok(())
+            } else {
+                self.sink.send(payload)
+            };
+        }
+        let mut frame = Vec::with_capacity(
+            usize::from(header.is_some()) * 2 + usize::from(prefix.is_some()) * 2 + payload.len(),
+        );
+        for prefix in [header, prefix].into_iter().flatten() {
+            frame.extend_from_slice(&prefix);
+        }
+        frame.extend_from_slice(payload);
+        self.sink.send(&frame)
+    }
+}
+
+/// Lets the download half wake an idle upload and stop retaining new frames.
+/// Frames already accepted are still delivered; setting the signal never
+/// discards unsent data. The writer commits each completed write so a
+/// cancelled write is retried in full.
+#[derive(Default)]
+struct ReplySignal {
+    replied: Cell<bool>,
+    waker: AtomicWaker,
+}
+
+impl ReplySignal {
+    fn mark_replied(&self) {
+        self.replied.set(true);
+        self.waker.wake();
+    }
+
+    const fn is_replied(&self) -> bool {
+        self.replied.get()
+    }
+
+    async fn wait(&self) {
+        poll_fn(|context| {
+            if self.is_replied() {
+                return Poll::Ready(());
+            }
+            self.waker.register(context.waker());
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+/// Uplink frames retained for the one permitted fallback. Frames move in and
+/// out without copying, and the queue has no size or frame-count limit.
+struct Replay {
+    frames: VecDeque<Vec<u8>>,
+    written: usize,
+    replied: Rc<ReplySignal>,
+}
+
+impl Replay {
+    fn new(frames: Vec<Vec<u8>>) -> Self {
+        Self {
+            frames: frames.into(),
+            written: 0,
+            replied: Rc::new(ReplySignal::default()),
+        }
+    }
+
+    /// The download half keeps this handle to notify an idle upload.
+    fn signal(&self) -> Rc<ReplySignal> {
+        Rc::clone(&self.replied)
+    }
+
+    fn is_replied(&self) -> bool {
+        self.replied.is_replied()
+    }
+
+    /// Returns the next frame not yet written, including frames accepted before
+    /// a reply. Once a reply was observed and every accepted frame is written,
+    /// the queue is released.
+    fn front(&mut self) -> Option<&[u8]> {
+        if self.written < self.frames.len() {
+            return self.frames.get(self.written).map(Vec::as_slice);
+        }
+        self.release_if_ready();
+        None
+    }
+
+    /// Marks the front frame as written only after its entire payload was sent.
+    /// Written frames remain available for fallback until the peer replies;
+    /// after a reply, the queue is released once all accepted frames are written.
+    fn commit(&mut self) {
+        if self.written < self.frames.len() {
+            self.written += 1;
+        }
+        self.release_if_ready();
+    }
+
+    fn release_if_ready(&mut self) {
+        if self.is_replied() && self.written == self.frames.len() {
+            self.frames.clear();
+            self.written = 0;
+        }
+    }
+
+    /// Retains a new frame before its first poll so a cancelled write can be
+    /// retried in full. Once a reply is received, returns the frame to the
+    /// caller to send directly. Empty frames carry no data and are ignored.
+    fn retain(&mut self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
+        if self.is_replied() {
+            return Err(frame);
+        }
+        if frame.is_empty() {
+            return Ok(());
+        }
+        self.frames.push_back(frame);
+        Ok(())
+    }
+
+    /// Returns all frames needed to reproduce the request on a fallback,
+    /// including frames already written, or `None` if a reply released them.
+    fn into_frames(self) -> Option<Vec<Vec<u8>>> {
+        if self.is_replied() {
+            None
+        } else {
+            Some(self.frames.into())
+        }
+    }
+}
 
 /// Identifies which side ended the TCP relay. Only an upstream failure may
 /// trigger the one fallback connection; a client failure must never replay.
@@ -35,30 +287,9 @@ struct TcpTarget<'host> {
     port: u16,
 }
 
-#[derive(Clone, Copy)]
-struct TcpRoute<'host> {
-    target: TcpTarget<'host>,
-    fallback_host: Option<&'host str>,
-}
-
 struct TcpAttempt {
     initial: Vec<Vec<u8>>,
     allow_fallback: bool,
-}
-
-/// One parsed request and the controls needed to dispatch it.
-pub struct RelayRequest<'host> {
-    initial: Vec<u8>,
-    fallback_host: Option<&'host str>,
-}
-
-impl<'host> RelayRequest<'host> {
-    pub const fn new(initial: Vec<u8>, fallback_host: Option<&'host str>) -> Self {
-        Self {
-            initial,
-            fallback_host,
-        }
-    }
 }
 
 /// Relays one TCP attempt. Returns the frames not yet written to the upstream.
@@ -161,7 +392,7 @@ where
             frame
         } else {
             let next = match replay.as_deref() {
-                Some(replay) if replay.is_replied().not() => {
+                Some(replay) if !replay.is_replied() => {
                     let signal = replay.signal();
                     let notified = pin!(signal.wait());
                     match select(pin!(input.next()), notified).await {
@@ -232,7 +463,8 @@ async fn relay_tcp_with_fallback<I, S, C>(
     input: &I,
     replies: &mut ResponseFrames<S>,
     connector: &C,
-    route: TcpRoute<'_>,
+    target: TcpTarget<'_>,
+    fallback_host: Option<&str>,
     initial: Vec<Vec<u8>>,
 ) -> Result<(), TunnelError>
 where
@@ -240,49 +472,42 @@ where
     S: FrameSink,
     C: Connector,
 {
-    let TcpRoute {
-        target,
-        fallback_host,
-    } = route;
-    let (end, frames) = relay_tcp(
-        input,
-        replies,
-        connector,
-        target,
-        TcpAttempt {
-            initial,
-            allow_fallback: true,
-        },
-    )
-    .await;
-    let TcpEnd::Upstream(error) = end else {
-        return end.into_result();
-    };
-    if let Some(error) = input.failure() {
-        return Err(error);
-    }
-    if input.is_closed() {
+    let mut host = target.host;
+    let mut initial = initial;
+    let mut allow_fallback = true;
+    loop {
+        let (end, frames) = relay_tcp(
+            input,
+            replies,
+            connector,
+            TcpTarget {
+                host,
+                port: target.port,
+            },
+            TcpAttempt {
+                initial,
+                allow_fallback,
+            },
+        )
+        .await;
+        let TcpEnd::Upstream(error) = end else {
+            return end.into_result();
+        };
+        if allow_fallback {
+            if let Some(error) = input.failure() {
+                return Err(error);
+            }
+            if !input.is_closed()
+                && let Some(frames) = frames
+            {
+                host = fallback_host.unwrap_or(host);
+                initial = frames;
+                allow_fallback = false;
+                continue;
+            }
+        }
         return error.map_or(Ok(()), Err);
     }
-    let Some(frames) = frames else {
-        return error.map_or(Ok(()), Err);
-    };
-    relay_tcp(
-        input,
-        replies,
-        connector,
-        TcpTarget {
-            host: fallback_host.unwrap_or(target.host),
-            port: target.port,
-        },
-        TcpAttempt {
-            initial: frames,
-            allow_fallback: false,
-        },
-    )
-    .await
-    .0
-    .into_result()
 }
 
 /// Resolves the first complete header before dispatching the destination.
@@ -292,7 +517,8 @@ pub async fn run<I, S, C, D>(
     sink: S,
     connector: &C,
     resolver: &D,
-    request: RelayRequest<'_>,
+    mut initial: Vec<u8>,
+    fallback_host: Option<&str>,
 ) -> Result<(), TunnelError>
 where
     I: FrameInput + ?Sized,
@@ -300,10 +526,6 @@ where
     C: Connector,
     D: DnsResolver,
 {
-    let RelayRequest {
-        mut initial,
-        fallback_host,
-    } = request;
     let header = loop {
         if let Some(header) = parse_header(&initial)? {
             break header;
@@ -321,11 +543,16 @@ where
     }
     match destination {
         Destination::Tcp { host, port } => {
-            let route = TcpRoute {
-                target: TcpTarget { host: &host, port },
+            let target = TcpTarget { host: &host, port };
+            relay_tcp_with_fallback(
+                input,
+                &mut replies,
+                connector,
+                target,
                 fallback_host,
-            };
-            relay_tcp_with_fallback(input, &mut replies, connector, route, vec![initial]).await
+                vec![initial],
+            )
+            .await
         }
         Destination::Dns => {
             match select(
