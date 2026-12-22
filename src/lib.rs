@@ -1,7 +1,10 @@
 //! VLESS proxy worker entry point.
 
 mod protocol;
-mod tunnel;
+mod relay;
+mod replay;
+mod response;
+mod shared;
 mod workers;
 
 use web_sys::BinaryType;

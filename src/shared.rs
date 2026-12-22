@@ -1,16 +1,10 @@
-//! Transport contracts and tunnel orchestration shared by runtime adapters.
-
-mod relay;
-mod replay;
-mod response;
+//! Transport contracts shared across tunnel modules.
 
 use std::fmt;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::protocol::ProtocolError;
-
-pub(crate) use relay::run;
 
 /// Failures that terminate a tunnel with WebSocket close code 1011.
 #[derive(Debug)]

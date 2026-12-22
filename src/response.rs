@@ -1,6 +1,6 @@
 //! VLESS response framing over WebSocket messages.
 
-use super::{FrameSink, TunnelError};
+use crate::shared::{FrameSink, TunnelError};
 
 const MAX_RESPONSE_MESSAGE_BYTES: usize = 16 * 1024;
 
@@ -58,5 +58,5 @@ impl<S: FrameSink> ResponseFrames<S> {
 }
 
 #[cfg(test)]
-#[path = "../../test/response.rs"]
+#[path = "../test/response.rs"]
 mod tests;

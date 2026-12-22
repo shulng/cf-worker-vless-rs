@@ -115,5 +115,5 @@ impl Replay {
 }
 
 #[cfg(test)]
-#[path = "../../test/replay.rs"]
+#[path = "../test/replay.rs"]
 mod tests;

@@ -22,7 +22,8 @@ use worker::{
 
 use crate::{
     protocol::decode_early_data,
-    tunnel::{self, ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError},
+    relay,
+    shared::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError},
 };
 
 const DOH_URL: &str = "https://1.1.1.1/dns-query";
@@ -323,7 +324,7 @@ pub(crate) async fn serve(
     };
     let runtime = WorkerRuntime;
     let initial = decode_early_data(early_data.as_deref().unwrap_or_default())?;
-    tunnel::run(&input, sink, &runtime, &runtime, initial, fallback_host).await
+    relay::run(&input, sink, &runtime, &runtime, initial, fallback_host).await
 }
 
 #[cfg(test)]

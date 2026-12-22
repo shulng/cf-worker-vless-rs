@@ -5,10 +5,10 @@ use std::pin::pin;
 use futures_util::future::{Either, select};
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 
-use super::replay::Replay;
-use super::response::ResponseFrames;
-use super::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError};
 use crate::protocol::{Destination, dns_datagram, parse_header};
+use crate::replay::Replay;
+use crate::response::ResponseFrames;
+use crate::shared::{ConnectError, Connector, DnsResolver, FrameInput, FrameSink, TunnelError};
 
 /// Identifies which side ended the TCP relay. Only an upstream failure may
 /// trigger the one fallback connection; a client failure must never replay.
@@ -294,5 +294,5 @@ where
 
 #[cfg(test)]
 #[allow(clippy::unused_async_trait_impl)]
-#[path = "../../test/relay.rs"]
+#[path = "../test/relay.rs"]
 mod tests;
