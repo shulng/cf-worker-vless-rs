@@ -2,12 +2,10 @@
 
 use crate::shared::{FrameSink, TunnelError};
 
-const MAX_RESPONSE_MESSAGE_BYTES: usize = 16 * 1024;
-
-/// Response framing and ownership of its output sink. It preserves the
-/// caller's payload boundaries and splits only to meet the 16 KiB limit.
-/// The two-byte response header is emitted once; an optional two-byte prefix
-/// (the DNS datagram length) belongs only to the current payload.
+/// Response framing and ownership of its output sink. Each payload is emitted
+/// as one WebSocket message without splitting it. The two-byte response header
+/// is emitted once; an optional two-byte prefix (the DNS datagram length)
+/// belongs only to the current payload.
 #[derive(Debug)]
 pub struct ResponseFrames<S> {
     header: Option<[u8; 2]>,
@@ -22,34 +20,28 @@ impl<S: FrameSink> ResponseFrames<S> {
         }
     }
 
-    /// Sends one payload, with every frame at most 16 KiB. Header and
-    /// prefix share a stack buffer with the first payload chunk, avoiding
-    /// a heap allocation on the response hot path.
+    /// Sends one payload unchanged. The response header and optional DNS
+    /// length prefix share its WebSocket message.
     pub fn send(&mut self, prefix: Option<[u8; 2]>, payload: &[u8]) -> Result<(), TunnelError> {
-        let mut emit = |frame| self.sink.send(frame);
-        if self.header.is_none() && prefix.is_none() {
-            for chunk in payload.chunks(MAX_RESPONSE_MESSAGE_BYTES) {
-                emit(chunk)?;
-            }
-            return Ok(());
+        let header = self.header.take();
+        if header.is_none() && prefix.is_none() {
+            return if payload.is_empty() {
+                Ok(())
+            } else {
+                self.sink.send(payload)
+            };
         }
-        let mut first = [0u8; MAX_RESPONSE_MESSAGE_BYTES];
-        let mut offset = 0;
-        if let Some(header) = self.header.take() {
-            first[..2].copy_from_slice(&header);
-            offset = 2;
+        let mut frame = Vec::with_capacity(
+            usize::from(header.is_some()) * 2 + usize::from(prefix.is_some()) * 2 + payload.len(),
+        );
+        if let Some(header) = header {
+            frame.extend_from_slice(&header);
         }
         if let Some(prefix) = prefix {
-            first[offset..offset + 2].copy_from_slice(&prefix);
-            offset += 2;
+            frame.extend_from_slice(&prefix);
         }
-        let first_len = payload.len().min(MAX_RESPONSE_MESSAGE_BYTES - offset);
-        first[offset..offset + first_len].copy_from_slice(&payload[..first_len]);
-        emit(&first[..offset + first_len])?;
-        for chunk in payload[first_len..].chunks(MAX_RESPONSE_MESSAGE_BYTES) {
-            emit(chunk)?;
-        }
-        Ok(())
+        frame.extend_from_slice(payload);
+        self.sink.send(&frame)
     }
 }
 
