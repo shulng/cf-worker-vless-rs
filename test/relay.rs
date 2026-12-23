@@ -379,6 +379,28 @@ fn fallback_uses_fallback_host_and_replays_initial_payload() {
 }
 
 #[test]
+fn fallback_uses_fallback_host_and_port() {
+    let (input, connector) = fallback_fixture([ReadMode::Error, ReadMode::Pending], Some(2));
+    let result = poll_once(run(
+        input.as_ref(),
+        RecordingSink,
+        &connector,
+        &UnusedDns,
+        Some("fallback.example:8443"),
+    ));
+
+    assert!(result.is_ok());
+    assert_eq!(
+        connector.hosts.borrow().as_slice(),
+        &[
+            ("127.0.0.1".to_owned(), 443),
+            ("fallback.example".to_owned(), 8443),
+        ]
+    );
+    assert_eq!(connector.writes.written_by(1), b"payload".to_vec());
+}
+
+#[test]
 fn fallback_is_attempted_at_most_once() {
     let (input, connector) = fallback_fixture([ReadMode::Error], None);
     let result = poll_once(run(

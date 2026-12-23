@@ -466,7 +466,7 @@ async fn relay_tcp_with_fallback<I, S, C>(
     input: &I,
     replies: &mut ResponseFrames<S>,
     connector: &C,
-    target: TcpTarget<'_>,
+    mut target: TcpTarget<'_>,
     fallback_host: Option<&str>,
     initial: Vec<Vec<u8>>,
 ) -> Result<(), TunnelError>
@@ -475,7 +475,13 @@ where
     S: FrameSink,
     C: Connector,
 {
-    let mut host = target.host;
+    let fallback = fallback_host.map(|spec| {
+        let (host, port) = spec
+            .rsplit_once(':')
+            .and_then(|(host, port)| port.parse().ok().map(|port| (host, port)))
+            .unwrap_or((spec, target.port));
+        TcpTarget { host, port }
+    });
     let mut initial = initial;
     let mut allow_fallback = true;
     loop {
@@ -483,10 +489,7 @@ where
             input,
             replies,
             connector,
-            TcpTarget {
-                host,
-                port: target.port,
-            },
+            target,
             TcpAttempt {
                 initial,
                 allow_fallback,
@@ -503,7 +506,7 @@ where
             if !input.is_closed()
                 && let Some(frames) = frames
             {
-                host = fallback_host.unwrap_or(host);
+                target = fallback.unwrap_or(target);
                 initial = frames;
                 allow_fallback = false;
                 continue;
